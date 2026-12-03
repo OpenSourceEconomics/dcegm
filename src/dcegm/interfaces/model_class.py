@@ -1,4 +1,3 @@
-import pickle as pkl
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 import jax
@@ -21,6 +20,7 @@ from dcegm.interfaces.jit_large_arrays import (
     split_structure_and_batch_info,
 )
 from dcegm.interfaces.sol_interface import model_solved
+from dcegm.interfaces.solution_io import load_solution, save_solution
 from dcegm.law_of_motion import calc_cont_grids_next_period
 from dcegm.likelihood import create_individual_likelihood_function
 from dcegm.numerical_integration import quadrature_legendre
@@ -198,11 +198,14 @@ class setup_model:
 
         Args:
             params: Model parameters.
-            load_sol_path: Optional path to a pickled solution dict
-                (``{"value", "policy", "endog_grid"}``); if given, the model is
-                not solved and this solution is loaded instead.
-            save_sol_path: Optional path to pickle the freshly computed
-                solution dict to. Ignored when ``load_sol_path`` is given.
+            load_sol_path: Optional path to a stored solution dict
+                (``{"value", "policy", "endog_grid"}``, ``.npz`` or ``.pkl``);
+                if given, the model is not solved and this solution is loaded
+                instead.
+            save_sol_path: Optional path to store the freshly computed
+                solution dict to. ``.npz`` stores plain numpy arrays that load
+                on any platform; ``.pkl`` pickles. Ignored when
+                ``load_sol_path`` is given.
 
         Returns:
             The solved model, wrapping ``value``, ``policy`` and
@@ -214,7 +217,7 @@ class setup_model:
             params, params_check_info=self.params_check_info
         )
         if load_sol_path is not None:
-            sol_dict = pkl.load(open(load_sol_path, "rb"))
+            sol_dict = load_solution(load_sol_path)
         else:
             value, policy, endog_grid = backward_induction(
                 params=params_processed,
@@ -231,7 +234,7 @@ class setup_model:
                 "endog_grid": endog_grid,
             }
             if save_sol_path is not None:
-                pkl.dump(sol_dict, open(save_sol_path, "wb"))
+                save_solution(sol_dict, save_sol_path)
 
         model_solved_class = model_solved(
             model=self,
@@ -262,10 +265,11 @@ class setup_model:
                 equation to it like every other period.
             seed: Random seed for the simulation's taste shocks and income
                 draws.
-            load_sol_path: Optional path to a pickled solution dict to load
-                instead of solving.
-            save_sol_path: Optional path to pickle the freshly computed
-                solution dict to. Ignored when ``load_sol_path`` is given.
+            load_sol_path: Optional path to a stored solution dict
+                (``.npz`` or ``.pkl``) to load instead of solving.
+            save_sol_path: Optional path to store the freshly computed
+                solution dict to (``.npz`` or ``.pkl``). Ignored when
+                ``load_sol_path`` is given.
 
         Returns:
             A long-format panel with a ``(period, agent)`` MultiIndex,
@@ -275,7 +279,7 @@ class setup_model:
         params_processed = process_params(params, self.params_check_info)
 
         if load_sol_path is not None:
-            sol_dict = pkl.load(open(load_sol_path, "rb"))
+            sol_dict = load_solution(load_sol_path)
         else:
             value, policy, endog_grid = backward_induction(
                 params=params_processed,
@@ -293,7 +297,7 @@ class setup_model:
                 "endog_grid": endog_grid,
             }
             if save_sol_path is not None:
-                pkl.dump(sol_dict, open(save_sol_path, "wb"))
+                save_solution(sol_dict, save_sol_path)
 
         sim_dict = simulate_all_periods(
             states_initial=states_initial,
