@@ -122,9 +122,17 @@ def process_stochastic_model_specifications(model_config):
 def create_sparse_stochastic_trans_map(
     model_structure, model_funcs, model_config_processed, from_saved
 ):
-    """Create sparse mapping from state-choice to stochastic states."""
+    """Create sparse mapping from state-choice to stochastic states.
+
+    Transitions that take params or an additional continuous state (e.g. experience) are
+    not evaluated here: every child state counts as reachable.
+
+    """
     state_choice_dict = model_structure["state_choice_space_dict"]
     stochastic_transitions_dict = model_funcs["processed_stochastic_funcs"]
+    additional_continuous_state_names = model_config_processed[
+        "continuous_states_info"
+    ]["additional_continuous_state_names"]
     threshold = 1e-6
 
     # Add index to state_choice_dict
@@ -137,14 +145,15 @@ def create_sparse_stochastic_trans_map(
         if stoch_name == "dummy_stochastic":
             continue
 
-        has_params = (
-            "params"
-            in inspect.signature(stochastic_transitions_dict[stoch_name]).parameters
+        signature = inspect.signature(stochastic_transitions_dict[stoch_name])
+        has_params = "params" in signature.parameters
+        has_continuous = any(
+            name in signature.parameters for name in additional_continuous_state_names
         )
         n_states = len(stoch_states)
         trans_func = stochastic_transitions_dict[stoch_name]
 
-        if has_params:
+        if has_params or has_continuous:
             index_eval = lambda index, n=n_states: np.ones(n) / n
             sparse_index_functions.append(index_eval)
             spares_stoch_trans_funcs += [trans_func]
