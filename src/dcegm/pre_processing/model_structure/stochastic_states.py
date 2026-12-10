@@ -483,6 +483,11 @@ def create_comp_stoch_trans_vec(model_funcs, model_config, stochastic_sparse):
     slots carry the probability of the repeated value; their child is out of range,
     so the solve skips them.
 
+    Each state's kept probabilities are rescaled to sum to 1 (padded slots
+    excluded). A value dropped below ``SPARSITY_THRESHOLD`` would otherwise leave
+    its mass out of the expectation in every period; the rescaling hands it to the
+    kept values instead. Values that are exactly zero change nothing.
+
     """
     if stochastic_sparse is None:
         return model_funcs["comp_stoch_trans_vec"]
@@ -491,15 +496,26 @@ def create_comp_stoch_trans_vec(model_funcs, model_config, stochastic_sparse):
     names = list(model_config["stochastic_states"])
     # Device arrays: indexed with the traced state-choice index inside the solve
     idxs = [jnp.asarray(stochastic_sparse["idxs"][name]) for name in names]
+    # Kept slots: the kept values are ascending and the padding repeats the first
+    # one (pad_kept_values_by_repetition), so a later slot equal to the first is
+    # padding.
+    kept_slots = []
+    for name in names:
+        idxs_np = np.asarray(stochastic_sparse["idxs"][name])
+        is_padding = (np.arange(idxs_np.shape[1]) > 0)[None, :] & (
+            idxs_np == idxs_np[:, :1]
+        )
+        kept_slots.append(jnp.asarray(~is_padding))
     funcs = [transition_funcs[name] for name in names]
     offset = stochastic_sparse["offset"]
 
     def sparse_transition_vec(params, **state_choice_vars):
         row = state_choice_vars["index"] - offset
         trans_vector = None
-        for func, idxs_state in zip(funcs, idxs):
+        for func, idxs_state, kept_state in zip(funcs, idxs, kept_slots):
             vec_full = func(**state_choice_vars, params=params)
             vec = vec_full[idxs_state[row]]
+            vec = vec / jnp.sum(jnp.where(kept_state[row], vec, 0.0))
             if trans_vector is None:
                 trans_vector = vec
             else:

@@ -25,6 +25,10 @@ Tests:
   but not zero; the child is dropped from the child map, but the simulation can
   still reach it. Deleting it makes building the model raise the same
   ``ValueError`` (reachable child is an invalid state).
+- ``test_below_threshold_mass_is_rescaled``: probability 9e-7 for ``s == 2``,
+  dropped from the child map. The kept probabilities are rescaled to sum to 1, so
+  the solution equals the dense one of the transition with the 9e-7 spread over the
+  kept values, and differs from the dense one with the 9e-7 dropped.
 - ``test_mass_outside_support_raises``: transition with params that is zero
   for ``s == 2`` at ``params_stoch_sparse`` and at its perturbed copies, but not at
   params far from them. The child is deleted. ``validate_exogenous`` passes at
@@ -199,6 +203,41 @@ def test_below_threshold_is_dropped_but_not_deletable():
     assert not support[:, 2].any()
     with pytest.raises(ValueError, match="exactly zero"):
         _setup(prob_s_below_threshold, sparsity_delete, non_params_stoch_sparse=True)
+
+
+TAIL = 9e-7
+
+
+def prob_s_small_tail(s):
+    """2 has a probability below the sparsity threshold."""
+    return jnp.array([0.6, 0.4 - TAIL, TAIL])
+
+
+def prob_s_small_tail_rescaled(s):
+    """prob_s_small_tail with the mass of 2 spread over 0 and 1."""
+    return jnp.array([0.6, 0.4 - TAIL, 0.0]) / (1 - TAIL)
+
+
+def prob_s_small_tail_dropped(s):
+    """prob_s_small_tail with the mass of 2 left out (sums to 1 - TAIL)."""
+    return jnp.array([0.6, 0.4 - TAIL, 0.0])
+
+
+def test_below_threshold_mass_is_rescaled():
+    sparse = _setup(prob_s_small_tail, sparsity_proxy, non_params_stoch_sparse=True)
+    assert not sparse.model_structure["stochastic_sparse_keep"]["s"][:, 2].any()
+    value_sparse = np.asarray(sparse.solve(PARAMS).value)
+    value_rescaled = np.asarray(
+        _setup(prob_s_small_tail_rescaled, sparsity_proxy).solve(PARAMS).value
+    )
+    value_dropped = np.asarray(
+        _setup(prob_s_small_tail_dropped, sparsity_proxy).solve(PARAMS).value
+    )
+    finite = np.isfinite(value_sparse)
+    np.testing.assert_allclose(
+        value_sparse[finite], value_rescaled[finite], rtol=1e-12, atol=1e-12
+    )
+    assert np.abs(value_sparse[finite] - value_dropped[finite]).max() > 1e-9
 
 
 def prob_s_far_params(s, params):
