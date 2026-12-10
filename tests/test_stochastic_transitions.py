@@ -316,7 +316,7 @@ def test_exog_processes(
         "choice": 0,
     }
 
-    prob_vector = model_funcs["compute_stochastic_transition_vec"](
+    prob_vector = model_funcs["comp_stoch_trans_vec"](
         params=params, **state_choices_test
     )
     prob_mother_health = model_funcs["processed_stochastic_funcs"]["health_mother"](

@@ -3,6 +3,7 @@ from typing import Callable, Dict
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from dcegm.pre_processing.batches.batch_creation import (
     bundle_law_of_motion_arrays,
@@ -27,7 +28,7 @@ from dcegm.pre_processing.model_structure.state_space import create_state_space
 from dcegm.pre_processing.model_structure.stochastic_states import (
     check_reachable_children_valid,
     compute_stochastic_support,
-    create_sparse_stochastic_trans_map,
+    create_comp_stoch_trans_vecs_for_batches,
     create_stochastic_state_mapping,
 )
 from dcegm.pre_processing.shared import (
@@ -125,15 +126,16 @@ def create_model_dict(
 
     # Support of the stochastic transitions. Without sparsity every child is kept
     # and none is zero, so every child must be a valid or proxied state.
+    params_stoch_sparse_processed = process_params_stoch_sparse(
+        params_stoch_sparse=params_stoch_sparse,
+        params_check_info=model_config_processed["params_check_info"],
+    )
     stochastic_support = compute_stochastic_support(
         model_structure=model_structure,
         model_funcs=model_funcs,
         model_config_processed=model_config_processed,
         non_params_stoch_sparse=non_params_stoch_sparse,
-        params_stoch_sparse=process_params_stoch_sparse(
-            params_stoch_sparse=params_stoch_sparse,
-            params_check_info=model_config_processed["params_check_info"],
-        ),
+        params_stoch_sparse=params_stoch_sparse_processed,
     )
     check_reachable_children_valid(
         model_structure=model_structure,
@@ -141,35 +143,24 @@ def create_model_dict(
         n_periods=model_config_processed["n_periods"],
     )
 
-    # Stored with the model, so a loaded model rebuilds the same sparse map without
-    # evaluating the transitions (and without params).
+    # The kept values are used per batch segment (create_batches_and_information):
+    # each segment gets its own sparse child map and width, carried in its batch
+    # arrays. A saved model stores the batch arrays, so loading needs no
+    # evaluation and no params.
     use_stochastic_sparsity = non_params_stoch_sparse or params_stoch_sparse is not None
     model_structure["stochastic_sparsity"] = use_stochastic_sparsity
     if use_stochastic_sparsity:
         model_structure["stochastic_sparse_keep"] = {
             name: support["keep"] for name, support in stochastic_support.items()
         }
-        n_stochastic_original = model_structure[
-            "map_state_choice_to_child_states"
-        ].shape[1]
-        (
-            model_structure["map_state_choice_to_child_states"],
-            model_structure["map_state_choice_to_child_states_actual"],
-            model_structure["state_choice_space_dict"],
-            model_funcs["compute_stochastic_transition_vec"],
-            model_funcs["sparse_processed_stochastic_funcs"],
-        ) = create_sparse_stochastic_trans_map(
-            model_structure=model_structure,
-            model_funcs=model_funcs,
-            model_config_processed=model_config_processed,
-            keep_by_state=model_structure["stochastic_sparse_keep"],
-            from_saved=False,
-        )
-        n_sparse = model_structure["map_state_choice_to_child_states"].shape[1]
-        print(
-            f"  stochastic transitions to children: {n_sparse:,} per state-choice "
-            f"(sparsified from {n_stochastic_original:,})"
-        )
+        # The transition function of a segment finds a row's kept values by its
+        # state-choice index, which every state-choice dict (and so every batch)
+        # carries as "index".
+        n_state_choices = model_structure["state_choice_space"].shape[0]
+        model_structure["state_choice_space_dict"] = {
+            **model_structure["state_choice_space_dict"],
+            "index": np.arange(n_state_choices),
+        }
 
     model_funcs["stochastic_state_mapping"] = create_stochastic_state_mapping(
         model_structure["stochastic_state_space"],
@@ -199,13 +190,19 @@ def create_model_dict(
         model_structure.pop("state_space_incl_proxies")
 
     batch_info = jax.tree.map(create_array_with_smallest_int_dtype, batch_info)
+    batch_info = jax.tree.map(jnp.asarray, batch_info)
+    add_comp_stoch_trans_vecs_for_batches(
+        model_funcs=model_funcs,
+        model_config=model_config_processed,
+        batch_info=batch_info,
+    )
     print("Model setup complete.")
     return {
         "model_config": model_config_processed,
         "model_funcs": model_funcs,
         # Model structure are also lists, therefore we use try function
         "model_structure": jax.tree.map(try_jax_array, model_structure),
-        "batch_info": jax.tree.map(jnp.asarray, batch_info),
+        "batch_info": batch_info,
     }
 
 
@@ -326,19 +323,12 @@ def load_model_dict(
         **specs_params_info,
     }
 
-    # Save full and then create sparsity
-    # The sparsity the model was built with is stored with it.
-    if model["model_structure"]["stochastic_sparsity"]:
-        (
-            model["model_funcs"]["compute_stochastic_transition_vec"],
-            model["model_funcs"]["sparse_processed_stochastic_funcs"],
-        ) = create_sparse_stochastic_trans_map(
-            model_structure=model["model_structure"],
-            model_funcs=model["model_funcs"],
-            model_config_processed=model["model_config"],
-            keep_by_state=model["model_structure"]["stochastic_sparse_keep"],
-            from_saved=True,
-        )
+    # Functions are not saved; the kept values of every segment are in batch_info.
+    add_comp_stoch_trans_vecs_for_batches(
+        model_funcs=model["model_funcs"],
+        model_config=model["model_config"],
+        batch_info=model["batch_info"],
+    )
 
     model["model_funcs"]["stochastic_state_mapping"] = create_stochastic_state_mapping(
         stochastic_state_space=model["model_structure"]["stochastic_state_space"],
@@ -375,3 +365,14 @@ def process_params_stoch_sparse(params_stoch_sparse, params_check_info):
     if params_stoch_sparse is None:
         return None
     return process_params(params_stoch_sparse, params_check_info=params_check_info)
+
+
+def add_comp_stoch_trans_vecs_for_batches(model_funcs, model_config, batch_info):
+    """Add the transition functions of the second last period and every segment."""
+    second_last, by_segment = create_comp_stoch_trans_vecs_for_batches(
+        model_funcs=model_funcs,
+        model_config=model_config,
+        batch_info=batch_info,
+    )
+    model_funcs["comp_stoch_trans_vec_second_last"] = second_last
+    model_funcs["comp_stoch_trans_vec_by_segment"] = by_segment

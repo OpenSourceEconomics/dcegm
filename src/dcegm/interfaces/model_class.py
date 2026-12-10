@@ -644,7 +644,7 @@ class setup_model:
         """
         child_states_df = self.get_child_states(state, choice)
 
-        trans_probs = self.model_funcs["compute_stochastic_transition_vec"](
+        trans_probs = self.model_funcs["comp_stoch_trans_vec"](
             params=params, choice=choice, **state
         )
         child_states_df["trans_probs"] = trans_probs
@@ -731,7 +731,7 @@ class setup_model:
                 quad_wealth[:, id_quad]
             )
 
-        trans_probs = self.model_funcs["compute_stochastic_transition_vec"](
+        trans_probs = self.model_funcs["comp_stoch_trans_vec"](
             params=params, choice=choice, **state
         )
         child_states_df["trans_probs"] = trans_probs

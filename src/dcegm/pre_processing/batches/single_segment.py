@@ -396,7 +396,13 @@ def prepare_and_align_batch_arrays(
 
     # Now create the child state arrays. As these can have different shapes than the
     # batches, we have to extend them:
-    max_child_state_index_batch = np.max(child_states_to_integrate_exog, axis=(1, 2))
+    # Padded slots hold the out-of-range position (see compute_child_dedup_for_batch)
+    child_position_or_zero = np.where(
+        child_states_to_integrate_exog == out_of_bounds_state_choice_idx,
+        0,
+        child_states_to_integrate_exog,
+    )
+    max_child_state_index_batch = np.max(child_position_or_zero, axis=(1, 2))
     (
         child_state_choice_idxs_to_interp,
         child_state_choices_to_aggr_choice,

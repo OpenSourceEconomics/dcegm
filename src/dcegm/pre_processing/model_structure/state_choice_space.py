@@ -313,8 +313,9 @@ def test_child_state_mapping(
     # update leads to an invalid state.
     all_children_invalid = np.all(idxs_child_states == invalid_state_space_idx, axis=1)
     if np.any(all_children_invalid):
+        first_invalid_row = np.flatnonzero(all_children_invalid)[0]
         invalid_state_choices_example = state_choice_space[
-            state_choices_idxs_wo_last[np.flatnonzero(all_children_invalid)[0]]
+            state_choices_idxs_wo_last[first_invalid_row]
         ]
         example_dict = {
             key: invalid_state_choices_example[i]

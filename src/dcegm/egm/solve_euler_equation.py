@@ -173,7 +173,7 @@ def compute_optimal_policy_and_value(
 
     compute_inverse_marginal_utility = model_funcs["compute_inverse_marginal_utility"]
     compute_utility = model_funcs["compute_utility"]
-    compute_stochastic_transition_vec = model_funcs["compute_stochastic_transition_vec"]
+    comp_stoch_trans_vec = model_funcs["comp_stoch_trans_vec"]
 
     discount_factor = model_funcs["read_funcs"]["discount_factor"](params)
     interest_rate = model_funcs["read_funcs"]["interest_rate"](params)
@@ -183,7 +183,7 @@ def compute_optimal_policy_and_value(
         marg_util_next=marg_util_next,
         emax_next=emax_next,
         compute_inverse_marginal_utility=compute_inverse_marginal_utility,
-        compute_stochastic_transition_vec=compute_stochastic_transition_vec,
+        comp_stoch_trans_vec=comp_stoch_trans_vec,
         params=params,
         discount_factor=discount_factor,
         interest_rate=interest_rate,
@@ -201,7 +201,7 @@ def solve_euler_equation(
     marg_util_next: jnp.ndarray,
     emax_next: jnp.ndarray,
     compute_inverse_marginal_utility: Callable,
-    compute_stochastic_transition_vec: Callable,
+    comp_stoch_trans_vec: Callable,
     params: Dict[str, float],
     discount_factor: float,
     interest_rate: float,
@@ -234,9 +234,7 @@ def solve_euler_equation(
             choice-specific expected value. Has shape (n_grid_wealth,).
 
     """
-    transition_vec = compute_stochastic_transition_vec(
-        params=params, **state_choice_vec
-    )
+    transition_vec = comp_stoch_trans_vec(params=params, **state_choice_vec)
 
     # Integrate out uncertainty over exogenous processes
     marginal_utility_next = jnp.nansum(transition_vec * marg_util_next)

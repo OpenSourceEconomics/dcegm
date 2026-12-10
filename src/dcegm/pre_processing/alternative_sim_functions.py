@@ -124,7 +124,7 @@ def process_alternative_sim_functions(
     continuous_states_info = model_config["continuous_states_info"]
 
     # Now exogenous transition function if present
-    compute_stochastic_transition_vec, processed_stochastic_funcs_dict = (
+    comp_stoch_trans_vec, processed_stochastic_funcs_dict = (
         create_stochastic_transition_function(
             stochastic_states_transition,
             model_config=model_config,
@@ -177,7 +177,7 @@ def process_alternative_sim_functions(
         "compute_assets_begin_of_period": compute_assets_begin_of_period,
         "next_period_continuous_state": next_period_continuous_state,
         "sparsity_condition": sparsity_condition,
-        "compute_stochastic_transition_vec": compute_stochastic_transition_vec,
+        "comp_stoch_trans_vec": comp_stoch_trans_vec,
         "processed_stochastic_funcs": processed_stochastic_funcs_dict,
         "state_specific_choice_set": state_specific_choice_set,
         "next_period_deterministic_state": next_period_deterministic_state,

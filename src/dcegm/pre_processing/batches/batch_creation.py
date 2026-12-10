@@ -4,6 +4,9 @@ from dcegm.pre_processing.batches.last_two_periods import (
     add_last_two_period_information,
 )
 from dcegm.pre_processing.batches.single_segment import create_single_segment_of_batches
+from dcegm.pre_processing.model_structure.stochastic_states import (
+    create_sparse_child_maps,
+)
 
 
 def _log_segment(id_segment, mode, bool_segment, segment_info, state_choice_space):
@@ -13,6 +16,7 @@ def _log_segment(id_segment, mode, bool_segment, segment_info, state_choice_spac
     period_str = f"period {p_lo}" if p_lo == p_hi else f"periods {p_lo}-{p_hi}"
     batches = np.asarray(segment_info["batches_state_choice_idx"])
     n_batches, width = batches.shape[0], batches.shape[1]
+    n_children = segment_info["child_states_to_integrate_stochastic"].shape[-1]
     leftover = (
         "" if segment_info.get("batches_cover_all", True) else " (+1 leftover batch)"
     )
@@ -21,7 +25,8 @@ def _log_segment(id_segment, mode, bool_segment, segment_info, state_choice_spac
     batch_word = "batch" if n_batches == 1 else "batches"
     print(
         f"    segment {id_segment}: {period_str} [{mode}] -> "
-        f"{n_batches} {batch_word} x {width} state-choices{pad}{leftover}"
+        f"{n_batches} {batch_word} x {width} state-choices{pad}{leftover}, "
+        f"{n_children} stochastic children per state-choice"
     )
     # largest_block shrinks the batch size from the segment's last-period size (the
     # search seed) down to the final width; period_max does not search (start is None).
@@ -175,6 +180,42 @@ def bundle_law_of_motion_arrays(
     return batch_info
 
 
+def _sparse_structure_for_rows(model_structure, rows):
+    """Model structure with the sparse child maps of the given state-choices.
+
+    Without stochastic sparsity the full child maps are used and the returned kept
+    values are None. With it, the rows get their own width
+    (``create_sparse_child_maps``); the kept values are stored with the batches and used
+    to generate the segment's transition function.
+
+    """
+    if not model_structure["stochastic_sparsity"]:
+        return model_structure, None
+    map_child, map_child_actual, stochastic_sparse = create_sparse_child_maps(
+        model_structure=model_structure, rows=rows
+    )
+    structure = {
+        **model_structure,
+        "map_state_choice_to_child_states": map_child,
+        "map_state_choice_to_child_states_actual": map_child_actual,
+    }
+    return structure, stochastic_sparse
+
+
+def _create_segment(bool_segment, model_structure, batch_mode):
+    """Batches of one segment, with its own sparse child map and width."""
+    structure, stochastic_sparse = _sparse_structure_for_rows(
+        model_structure, bool_segment
+    )
+    segment_info = create_single_segment_of_batches(
+        bool_segment,
+        structure,
+        batch_mode=batch_mode,
+    )
+    segment_info["stochastic_sparse"] = stochastic_sparse
+    return segment_info
+
+
 def create_batches_and_information(
     model_structure,
     n_periods,
@@ -214,10 +255,18 @@ def create_batches_and_information(
             batch arrays from the step before.
 
     """
+    state_choice_space = model_structure["state_choice_space"]
+
+    # The second last period is solved outside the scan, with its own sparse child
+    # map and width.
+    structure_second_last, stochastic_sparse_second_last = _sparse_structure_for_rows(
+        model_structure, state_choice_space[:, 0] == n_periods - 2
+    )
     last_two_period_info = add_last_two_period_information(
         n_periods=n_periods,
-        model_structure=model_structure,
+        model_structure=structure_second_last,
     )
+    last_two_period_info["stochastic_sparse"] = stochastic_sparse_second_last
 
     if n_periods == 2:
         # In the case of a two period model, we just need the information of the last
@@ -229,7 +278,6 @@ def create_batches_and_information(
 
         return batch_info
 
-    state_choice_space = model_structure["state_choice_space"]
     bool_state_choices_to_batch = state_choice_space[:, 0] < n_periods - 2
     print("  batches:")
 
@@ -245,7 +293,7 @@ def create_batches_and_information(
                 f"batch_mode must be one of {valid_batch_modes}. Got {batch_mode}."
             )
 
-        single_batch_segment_info = create_single_segment_of_batches(
+        single_batch_segment_info = _create_segment(
             bool_state_choices_to_batch,
             model_structure,
             batch_mode=batch_mode,
@@ -316,7 +364,7 @@ def create_batches_and_information(
             split_cond = state_choice_space[:, 0] < period_to_split
             bool_state_choices_segment = bool_state_choices_to_batch & (~split_cond)
 
-            segment_batch_info = create_single_segment_of_batches(
+            segment_batch_info = _create_segment(
                 bool_state_choices_segment,
                 model_structure,
                 batch_mode=batch_mode[id_segment],
@@ -333,7 +381,7 @@ def create_batches_and_information(
             # Set the bools to False which have been batched already
             bool_state_choices_to_batch = bool_state_choices_to_batch & split_cond
 
-        last_segment_batch_info = create_single_segment_of_batches(
+        last_segment_batch_info = _create_segment(
             bool_state_choices_to_batch,
             model_structure,
             batch_mode=batch_mode[n_segments - 1],

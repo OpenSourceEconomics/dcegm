@@ -84,7 +84,7 @@ def test_sparse_map_keeps_children_of_continuous_transition():
             "state_choice_space_dict"
         ].items()
     }
-    trans_vec = model_sparse.model_funcs["compute_stochastic_transition_vec"](
+    trans_vec = model_sparse.model_funcs["comp_stoch_trans_vec"](
         params=params, **state_choice, experience=jnp.array(0.5)
     )
     aaae(trans_vec, jnp.array([0.5, 0.5]))
@@ -113,17 +113,10 @@ def test_sparse_map_drops_child_zero_on_the_whole_grid():
     keep = model_sparse.model_structure["stochastic_sparse_keep"]["bonus"]
     assert keep[:, :2].any(axis=0).all()
     assert not keep[:, 2].any()
-    # The sparse transition vector has two entries
-    state_choice = {
-        name: values[0]
-        for name, values in model_sparse.model_structure[
-            "state_choice_space_dict"
-        ].items()
-    }
-    trans_vec = model_sparse.model_funcs["compute_stochastic_transition_vec"](
-        params=params, **state_choice, experience=jnp.array(0.5)
-    )
-    aaae(trans_vec, jnp.array([0.5, 0.5]))
+    # Two children per state-choice in every batch segment
+    for id_segment in range(model_sparse.batch_info["n_segments"]):
+        segment = model_sparse.batch_info[f"batches_info_segment_{id_segment}"]
+        assert segment["child_states_to_integrate_stochastic"].shape[-1] == 2
 
     solved_dense = model_dense.solve(params)
     solved_sparse = model_sparse.solve(params)

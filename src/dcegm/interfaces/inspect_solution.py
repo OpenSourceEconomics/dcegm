@@ -100,13 +100,18 @@ def partially_solve(
     last_two_period_batch_info["idx_state_choices_second_last_period"] = (
         last_two_period_batch_info["idx_state_choices_second_last_period"] - rescale_idx
     )
+    # The second last period and every segment have their own transition function.
+    model_funcs_second_last = {
+        **model_funcs,
+        "comp_stoch_trans_vec": model_funcs["comp_stoch_trans_vec_second_last"],
+    }
     last_two_period_sols = solve_last_two_periods(
         params=params,
         continuous_states_info=continuous_states_info,
         model_structure=model_structure,
         income_shocks_scaled=income_shocks_scaled,
         income_shock_weights=income_shock_weights,
-        model_funcs=model_funcs,
+        model_funcs=model_funcs_second_last,
         upper_envelope_method=model_config["upper_envelope"]["method"],
         skip_endog_grid_storage=skip_endog_grid_storage,
         last_two_period_batch_info=last_two_period_batch_info,
@@ -155,6 +160,12 @@ def partially_solve(
     stop_segment_loop = False
     for id_segment in range(batch_info_internal["n_segments"]):
         segment_info = batch_info_internal[f"batches_info_segment_{id_segment}"]
+        model_funcs_segment = {
+            **model_funcs,
+            "comp_stoch_trans_vec": model_funcs["comp_stoch_trans_vec_by_segment"][
+                id_segment
+            ],
+        }
 
         n_batches_in_segment = segment_info["batches_state_choice_idx"].shape[0]
 
@@ -228,7 +239,7 @@ def partially_solve(
                 continuous_grids_info=continuous_states_info,
                 state_choice_space_dict=model_structure["state_choice_space_dict"],
                 income_shocks_scaled=income_shocks_scaled,
-                model_funcs=model_funcs,
+                model_funcs=model_funcs_segment,
                 income_shock_weights=income_shock_weights,
                 upper_envelope_method=model_config["upper_envelope"]["method"],
                 skip_endog_grid_storage=skip_endog_grid_storage,

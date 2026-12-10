@@ -82,15 +82,29 @@ def compute_child_dedup_for_batch(
     child_states_idxs = map_state_choice_to_child_states[batch]
     n_stochastic_states = child_states_idxs.shape[1]
 
-    unique_child_states, first_occurrence_state, inverse_ids = np.unique(
-        child_states_idxs, return_index=True, return_inverse=True
+    # Padded slots of a sparse child map hold the invalid sentinel (see
+    # create_sparse_child_maps). They get the out-of-range position
+    # out_of_bounds_state_choice_idx, so in the solve their gathered child value is
+    # NaN and jnp.nansum skips them.
+    child_states_flat = child_states_idxs.ravel()
+    is_child = child_states_flat < state_space.shape[0]
+    flat_positions_of_children = np.flatnonzero(is_child)
+    unique_child_states, first_occurrence_among_children, inverse_ids = np.unique(
+        child_states_flat[is_child], return_index=True, return_inverse=True
     )
-    child_states_to_integrate_exog = inverse_ids.reshape(child_states_idxs.shape)
+    child_states_to_integrate_flat = np.full(
+        child_states_flat.shape[0], out_of_bounds_state_choice_idx, dtype=int
+    )
+    child_states_to_integrate_flat[is_child] = inverse_ids
+    child_states_to_integrate_exog = child_states_to_integrate_flat.reshape(
+        child_states_idxs.shape
+    )
     n_unique_child_states = unique_child_states.shape[0]
 
     # A representative parent state-choice (by local row within `batch`) for each
     # unique child state -- the batch row/stochastic-draw where that child state
     # first occurs.
+    first_occurrence_state = flat_positions_of_children[first_occurrence_among_children]
     representative_parent_row = first_occurrence_state // n_stochastic_states
     representative_parent_state_choice_per_child_state = batch[
         representative_parent_row

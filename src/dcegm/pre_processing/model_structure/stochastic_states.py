@@ -9,7 +9,6 @@ from jax import numpy as jnp
 from dcegm.law_of_motion import compute_own_continuous_grid_combos
 from dcegm.pre_processing.model_structure.shared import span_subspace
 from dcegm.pre_processing.shared import (
-    create_array_with_smallest_int_dtype,
     determine_function_arguments_and_partial_model_specs,
 )
 
@@ -25,7 +24,7 @@ def create_stochastic_transition_function(
     """
     if "stochastic_states" not in model_config:
         model_config["stochastic_states"] = {"dummy_stochastic": [0]}
-        compute_stochastic_transition_vec = return_dummy_stochastic_transition
+        comp_stoch_trans_vec = return_dummy_stochastic_transition
         func_dict = {}
     else:
         func_dict = process_stochastic_transitions(
@@ -36,11 +35,11 @@ def create_stochastic_transition_function(
 
         trans_func_list = [func_dict[name] for name in func_dict.keys()]
 
-        compute_stochastic_transition_vec = partial(
+        comp_stoch_trans_vec = partial(
             get_stochastic_transition_vec, transition_funcs=trans_func_list
         )
 
-    return compute_stochastic_transition_vec, func_dict
+    return comp_stoch_trans_vec, func_dict
 
 
 def process_stochastic_transitions(
@@ -167,7 +166,7 @@ def compute_stochastic_support(
 
     """
     state_choice_dict = model_structure["state_choice_space_dict"]
-    n_state_choices = len(state_choice_dict[next(iter(state_choice_dict))])
+    n_state_choices = model_structure["state_choice_space"].shape[0]
     continuous_states_info = model_config_processed["continuous_states_info"]
     additional_continuous_state_names = continuous_states_info[
         "additional_continuous_state_names"
@@ -177,9 +176,8 @@ def compute_stochastic_support(
     if params_stoch_sparse is None:
         params_list = None
     else:
-        params_list = [params_stoch_sparse] + create_perturbed_params(
-            params_stoch_sparse
-        )
+        perturbed_params = create_perturbed_params(params_stoch_sparse)
+        params_list = [params_stoch_sparse] + perturbed_params
 
     support = {}
     for stoch_name, stoch_states in model_config_processed["stochastic_states"].items():
@@ -209,7 +207,8 @@ def compute_stochastic_support(
             continuous_grid_functions=model_funcs["continuous_grid_functions"],
             additional_continuous_state_names=additional_continuous_state_names,
         )
-        eval_block = jax.jit(jax.vmap(eval_one, in_axes=(0, None)))
+        eval_block_vmapped = jax.vmap(eval_one, in_axes=(0, None))
+        eval_block = jax.jit(eval_block_vmapped)
 
         keep_blocks = []
         zero_blocks = []
@@ -218,13 +217,15 @@ def compute_stochastic_support(
             block = {key: var[start:stop] for key, var in state_choice_dict.items()}
             if has_params:
                 # Shape (n_params, n_block, n_grid, n_values)
-                probs = np.stack(
-                    [np.asarray(eval_block(block, params)) for params in params_list]
-                )
+                probs_by_params = []
+                for params in params_list:
+                    probs_params = eval_block(block, params)
+                    probs_by_params.append(probs_params)
+                probs = np.stack(probs_by_params)
                 zero = np.all(probs == 0, axis=(0, 2))
                 keep = ~zero
             else:
-                probs = np.asarray(eval_block(block, None))
+                probs = eval_block(block, None)
                 zero = np.all(probs == 0, axis=1)
                 keep = np.any(probs >= SPARSITY_THRESHOLD, axis=1)
             keep_blocks.append(keep)
@@ -289,7 +290,8 @@ def create_perturbed_params(params):
                 + PERTURBATION_SCALE * additive
             )
 
-        perturbed.append(jax.tree.map(shift, params))
+        params_shifted = jax.tree.map(shift, params)
+        perturbed.append(params_shifted)
     return perturbed
 
 
@@ -303,13 +305,11 @@ def check_reachable_children_valid(model_structure, support, n_periods):
     reached with probability exactly zero.
 
     """
-    map_child = np.asarray(model_structure["map_state_choice_to_child_states"])
+    map_child = model_structure["map_state_choice_to_child_states"]
     n_states = model_structure["state_space"].shape[0]
     # State-choices of the last period have no children.
-    has_children = (
-        np.asarray(model_structure["state_choice_space_dict"]["period"]) < n_periods - 1
-    )
-    stochastic_names = list(support.keys())
+    has_children = model_structure["state_choice_space_dict"]["period"] < n_periods - 1
+    stochastic_names = list(support)
     if len(stochastic_names) == 0:
         reachable = np.broadcast_to(has_children[:, None], map_child.shape)
         _raise_if_invalid_reachable(model_structure, map_child, reachable, n_states)
@@ -341,15 +341,17 @@ def _raise_if_invalid_reachable(
     if not np.any(invalid_reachable):
         return
     row, col = np.argwhere(invalid_reachable)[0]
-    state_choice_space = np.asarray(model_structure["state_choice_space"])
+    state_choice_space = model_structure["state_choice_space"]
     names = list(model_structure["discrete_states_names"])
-    state_choice = dict(zip(names + ["choice"], state_choice_space[row + row_offset]))
-    stochastic_values = dict(
-        zip(
-            model_structure["stochastic_states_names"],
-            np.asarray(model_structure["stochastic_state_space"])[col],
-        )
-    )
+    state_choice_row = state_choice_space[row + row_offset]
+    state_choice = {
+        name: state_choice_row[i] for i, name in enumerate(names + ["choice"])
+    }
+    stochastic_row = model_structure["stochastic_state_space"][col]
+    stochastic_values = {
+        name: stochastic_row[i]
+        for i, name in enumerate(model_structure["stochastic_states_names"])
+    }
     raise ValueError(
         f"\n\nThe state-choice\n\n{state_choice}\n\nreaches the child with the "
         f"stochastic states\n\n{stochastic_values}\n\nwith a probability that is "
@@ -361,150 +363,172 @@ def _raise_if_invalid_reachable(
     )
 
 
-def create_sparse_stochastic_trans_map(
-    model_structure,
-    model_funcs,
-    model_config_processed,
-    keep_by_state,
-    from_saved,
-):
-    """Create sparse mapping from state-choice to stochastic states.
+def create_sparse_child_maps(model_structure, rows):
+    """Sparse child maps for a set of state-choices (a batch segment).
 
-    ``keep_by_state`` holds, per stochastic state, the children kept in the child map
-    (``keep`` of ``compute_stochastic_support``). When loading a saved model it comes
-    from the saved model structure.
+    Each stochastic state gets one width for the given state-choices: the largest
+    number of kept values (``model_structure["stochastic_sparse_keep"]``) among them.
+    A state-choice with fewer kept values is padded. In the child map a padded slot
+    holds the invalid sentinel; the batch dedup turns it into an out-of-range child
+    position, so in the solve its child value is NaN and ``jnp.nansum`` skips it.
+    In ``idxs`` a padded slot repeats the first kept value, so the transition
+    function can index the full transition vector with it.
+
+    Args:
+        model_structure: Holds the full child maps (all stochastic combinations,
+            invalid children as sentinel) and the kept values.
+        rows: Boolean array over the state-choice space; the state-choices to map.
+            They must be contiguous (a range of periods).
+
+    Returns:
+        tuple:
+
+        - map_child: sparse child map, shape (n_state_choices, width). Rows outside
+          ``rows`` hold the invalid sentinel and must not be used.
+        - map_child_actual: the same for the actual (non-proxy) children.
+        - stochastic_sparse: ``idxs`` (per stochastic state the kept values, shape
+          (n_rows, width of the state)) and ``offset`` (state-choice index of the
+          first row). Read by ``create_comp_stoch_trans_vec``.
 
     """
-    state_choice_dict = model_structure["state_choice_space_dict"]
-    stochastic_transitions_dict = model_funcs["processed_stochastic_funcs"]
-
-    # Add index to state_choice_dict
-    n_state_choices = len(state_choice_dict[next(iter(state_choice_dict))])
-    sparse_index_functions = []
-    spares_stoch_trans_funcs = []
-    trans_func_dict = {}
-
-    for stoch_name, stoch_states in model_config_processed["stochastic_states"].items():
-        if stoch_name == "dummy_stochastic":
-            continue
-
-        n_states = len(stoch_states)
-        trans_func = stochastic_transitions_dict[stoch_name]
-        zero_mask = ~np.asarray(keep_by_state[stoch_name])
-
-        max_n_zeros = zero_mask.sum(axis=1).min()
-        if max_n_zeros == 0:
-            # No sparsity for this state
-            index_eval = lambda index, n=n_states: np.ones(n) / n
-            sparse_index_functions.append(index_eval)
-            spares_stoch_trans_funcs += [trans_func]
-            trans_func_dict[stoch_name] = trans_func
-            continue
-        n_keep = zero_mask.shape[1] - max_n_zeros
-
-        keep_mask = ~zero_mask
-        keep_indices = np.where(keep_mask, np.arange(keep_mask.shape[1]), -1)
-
-        # Get sorted positions and the original indices
-        sort_order = np.argsort(keep_indices, axis=1)
-        indices_to_keep = np.take_along_axis(keep_indices, sort_order, axis=1)[
-            :, -n_keep:
-        ]
-
-        # For positions with -1, use the original position from sort_order
-        original_positions = sort_order[:, -n_keep:]
-        indices_to_keep = np.where(
-            indices_to_keep == -1, original_positions, indices_to_keep
+    keep_by_state = model_structure["stochastic_sparse_keep"]
+    full_map = model_structure["map_state_choice_to_child_states"]
+    full_map_actual = model_structure["map_state_choice_to_child_states_actual"]
+    n_state_choices = full_map.shape[0]
+    row_idxs = np.flatnonzero(rows)
+    offset = row_idxs[0]
+    if not np.array_equal(row_idxs, np.arange(offset, offset + len(row_idxs))):
+        raise ValueError(
+            "Internal error: the state-choices of a batch segment are not contiguous."
         )
-        # Sort again to get indices in ascending order
-        indices_to_keep = np.sort(indices_to_keep, axis=1)
-        indices_to_keep = jnp.asarray(indices_to_keep)
-        indices_to_keep = create_array_with_smallest_int_dtype(indices_to_keep)
 
-        def create_sparse_func(trans_f, indices_keep):
-            def sparse_trans_func(**kwargs):
-                index_to_keep = indices_keep[kwargs["index"]]
-                return trans_f(**kwargs)[index_to_keep]
+    idxs_by_state = {}
+    columns = None
+    is_padding = None
+    for name, keep in keep_by_state.items():
+        keep_rows = keep[row_idxs]
+        n_values = keep_rows.shape[1]
+        value_idxs, padding = pad_kept_values_by_repetition(keep_rows, name)
+        idxs_by_state[name] = value_idxs
 
-            return sparse_trans_func
+        # Columns of the full child map, in the order of the Kronecker product (the
+        # full child map is ordered like the stochastic state space: the last state
+        # varies fastest). A combined slot is padding if any of its states is.
+        if columns is None:
+            columns = value_idxs.astype(np.int64)
+            is_padding = padding
+        else:
+            columns = columns[:, :, None] * n_values + value_idxs[:, None, :]
+            columns = columns.reshape(len(row_idxs), -1)
+            is_padding = is_padding[:, :, None] | padding[:, None, :]
+            is_padding = is_padding.reshape(len(row_idxs), -1)
 
-        sparse_trans_func = create_sparse_func(trans_func, indices_to_keep)
-
-        spares_stoch_trans_funcs += [sparse_trans_func]
-        trans_func_dict[stoch_name] = sparse_trans_func
-
-        # Create sparse eval function that returns NaN for deleted states
-        def create_nan_padded_eval(indices_keep, n_total):
-            def nan_padded_eval(index):
-                result = jnp.full(n_total, jnp.nan)
-                result = result.at[indices_keep[index]].set(1.0)
-                return result
-
-            return nan_padded_eval
-
-        index_eval = create_nan_padded_eval(indices_to_keep, n_states)
-        sparse_index_functions.append(index_eval)
-
-    compute_stochastic_transition_vec = partial(
-        get_stochastic_transition_vec, transition_funcs=spares_stoch_trans_funcs
+    width = columns.shape[1]
+    invalid_idx = np.iinfo(full_map.dtype).max
+    invalid_idx_actual = np.iinfo(full_map_actual.dtype).max
+    map_child = np.full((n_state_choices, width), invalid_idx, dtype=full_map.dtype)
+    map_child_actual = np.full(
+        (n_state_choices, width), invalid_idx_actual, dtype=full_map_actual.dtype
     )
-    if from_saved:
-        return compute_stochastic_transition_vec, trans_func_dict
+    children = np.take_along_axis(full_map[row_idxs], columns, axis=1)
+    children_actual = np.take_along_axis(full_map_actual[row_idxs], columns, axis=1)
+    map_child[row_idxs] = np.where(is_padding, invalid_idx, children)
+    map_child_actual[row_idxs] = np.where(
+        is_padding, invalid_idx_actual, children_actual
+    )
 
-    # Evaluate kronecker product with NaNs
-    def kronecker_with_index(idx):
-        trans_vector = sparse_index_functions[0](idx)
-        for func in sparse_index_functions[1:]:
-            trans_vector = jnp.kron(trans_vector, func(idx))
+    # Kept children are reachable, so check_reachable_children_valid has made sure
+    # they are valid.
+    n_states_valid = model_structure["state_space"].shape[0]
+    if np.any(children[~is_padding] >= n_states_valid):
+        raise ValueError(
+            "Internal error: the sparse child map contains an invalid child state."
+        )
+    stochastic_sparse = {"idxs": idxs_by_state, "offset": int(offset)}
+    return map_child, map_child_actual, stochastic_sparse
+
+
+def pad_kept_values_by_repetition(keep, stoch_name):
+    """Kept values of every state-choice, padded to the largest count.
+
+    Returns the value indices, shape (n_state_choices, n_keep), in ascending order with
+    the padding repeating the first kept value, and the padding mask.
+
+    """
+    n_kept = keep.sum(axis=1)
+    if np.any(n_kept == 0):
+        row = np.flatnonzero(n_kept == 0)[0]
+        raise ValueError(
+            f"Stochastic state {stoch_name} keeps no value for the {row}-th "
+            f"state-choice of a batch segment: every probability is below the "
+            f"sparsity threshold."
+        )
+    n_keep = n_kept.max()
+    # Kept values first, in ascending order (stable sort of the dropped flag)
+    order = np.argsort(~keep, axis=1, kind="stable")[:, :n_keep]
+    slot = np.arange(n_keep)[None, :]
+    is_padding = slot >= n_kept[:, None]
+    value_idxs = np.where(is_padding, order[:, :1], order)
+    return value_idxs, is_padding
+
+
+def create_comp_stoch_trans_vec(model_funcs, model_config, stochastic_sparse):
+    """Transition function of one batch segment.
+
+    Without stochastic sparsity (``stochastic_sparse`` is None) it is the full
+    Kronecker product, ``model_funcs["comp_stoch_trans_vec"]``. With it, every
+    stochastic state's vector is restricted to the segment's kept values of the row,
+    ``idxs[index - offset]``. The row's state-choice index ``index`` is part of the
+    state-choice dict (``state_choice_space_dict``, see ``setup_model``). Padded
+    slots carry the probability of the repeated value; their child is out of range,
+    so the solve skips them.
+
+    """
+    if stochastic_sparse is None:
+        return model_funcs["comp_stoch_trans_vec"]
+
+    transition_funcs = model_funcs["processed_stochastic_funcs"]
+    names = list(model_config["stochastic_states"])
+    # Device arrays: indexed with the traced state-choice index inside the solve
+    idxs = [jnp.asarray(stochastic_sparse["idxs"][name]) for name in names]
+    funcs = [transition_funcs[name] for name in names]
+    offset = stochastic_sparse["offset"]
+
+    def sparse_transition_vec(params, **state_choice_vars):
+        row = state_choice_vars["index"] - offset
+        trans_vector = None
+        for func, idxs_state in zip(funcs, idxs):
+            vec_full = func(**state_choice_vars, params=params)
+            vec = vec_full[idxs_state[row]]
+            if trans_vector is None:
+                trans_vector = vec
+            else:
+                trans_vector = jnp.kron(trans_vector, vec)
         return trans_vector
 
-    # Only the NaN pattern is used below, so evaluate in blocks and keep booleans.
-    block_size = 10_000
-    keep_mask = np.concatenate(
-        [
-            ~np.isnan(
-                np.asarray(
-                    jax.vmap(kronecker_with_index)(
-                        jnp.arange(start, min(start + block_size, n_state_choices))
-                    )
-                )
+    return sparse_transition_vec
+
+
+def create_comp_stoch_trans_vecs_for_batches(model_funcs, model_config, batch_info):
+    """Transition functions of the second last period and every batch segment.
+
+    Built at setup and again when loading a saved model: functions are not saved,
+    the kept values in ``batch_info`` are.
+
+    """
+    second_last = create_comp_stoch_trans_vec(
+        model_funcs=model_funcs,
+        model_config=model_config,
+        stochastic_sparse=batch_info["last_two_period_info"]["stochastic_sparse"],
+    )
+    by_segment = []
+    if not batch_info["two_period_model"]:
+        for id_segment in range(batch_info["n_segments"]):
+            segment_info = batch_info[f"batches_info_segment_{id_segment}"]
+            segment_func = create_comp_stoch_trans_vec(
+                model_funcs=model_funcs,
+                model_config=model_config,
+                stochastic_sparse=segment_info["stochastic_sparse"],
             )
-            for start in range(0, n_state_choices, block_size)
-        ]
-    )
-
-    # Select non-NaN child states directly
-    sparse_child_states_mapping = model_structure["map_state_choice_to_child_states"][
-        keep_mask
-    ].reshape(keep_mask.shape[0], -1)
-    sparse_child_states_mapping_actual = model_structure[
-        "map_state_choice_to_child_states_actual"
-    ][keep_mask].reshape(keep_mask.shape[0], -1)
-
-    # Short rows are padded with dropped children. Until padding repeats a kept
-    # child, a padded child must not be an invalid state. State-choices of the last
-    # period have no children (only invalid entries) and are skipped.
-    n_states_valid = model_structure["state_space"].shape[0]
-    sparse_invalid = np.asarray(sparse_child_states_mapping) >= n_states_valid
-    has_children = ~np.all(
-        np.asarray(model_structure["map_state_choice_to_child_states"])
-        >= n_states_valid,
-        axis=1,
-    )
-    if np.any(sparse_invalid[has_children]):
-        raise ValueError(
-            "The sparse child map pads a state-choice with a child that is an "
-            "invalid state. Padding with invalid states is not supported yet."
-        )
-
-    state_choice_dict_with_idx = {
-        **state_choice_dict,
-        "index": jnp.arange(n_state_choices),
-    }
-    return (
-        sparse_child_states_mapping,
-        sparse_child_states_mapping_actual,
-        state_choice_dict_with_idx,
-        compute_stochastic_transition_vec,
-        trans_func_dict,
-    )
+            by_segment.append(segment_func)
+    return second_last, by_segment

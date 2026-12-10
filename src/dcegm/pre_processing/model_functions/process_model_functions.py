@@ -118,7 +118,7 @@ def process_model_functions_and_extract_info(
     }
 
     # Now exogenous transition function if present
-    compute_stochastic_transition_vec, stochastic_transitions_dict = (
+    comp_stoch_trans_vec, stochastic_transitions_dict = (
         create_stochastic_transition_function(
             stochastic_states_transitions,
             model_config=model_config,
@@ -181,7 +181,7 @@ def process_model_functions_and_extract_info(
         "compute_assets_begin_of_period": compute_assets_begin_of_period,
         "next_period_continuous_state": next_period_continuous_state,
         "sparsity_condition": sparsity_condition,
-        "compute_stochastic_transition_vec": compute_stochastic_transition_vec,
+        "comp_stoch_trans_vec": comp_stoch_trans_vec,
         "processed_stochastic_funcs": stochastic_transitions_dict,
         "state_specific_choice_set": state_specific_choice_set,
         "next_period_deterministic_state": next_period_deterministic_state,
