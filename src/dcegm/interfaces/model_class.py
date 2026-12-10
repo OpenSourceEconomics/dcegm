@@ -65,7 +65,8 @@ class setup_model:
         debug_info: Optional[str] = None,
         model_save_path: Optional[str] = None,
         model_load_path: Optional[str] = None,
-        use_stochastic_sparsity: bool = False,
+        non_params_stoch_sparse: bool = False,
+        params_stoch_sparse: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Build (or load) the model and cache its structure on the instance.
 
@@ -109,11 +110,24 @@ class setup_model:
             model_save_path: Optional path to save the built model dict to.
             model_load_path: Optional path to load a previously saved model
                 dict from, skipping the build.
-            use_stochastic_sparsity: EXPERIMENTAL: use stochastic transition
-                sparsity.
+            non_params_stoch_sparse: Evaluate the stochastic transitions without
+                params at build and drop the children with probability below
+                1e-6 from the child map.
+            params_stoch_sparse: Params at which the stochastic transitions with
+                params are evaluated at build. Only children that are zero by
+                construction (zero at these and at perturbed params) are dropped.
+                ``None`` keeps these transitions dense.
+                Both are stored with a saved model and must not be passed with
+                ``model_load_path``.
 
         """
         if model_load_path is not None:
+            if non_params_stoch_sparse or params_stoch_sparse is not None:
+                raise ValueError(
+                    "The stochastic sparsity is stored with the saved model. Do not "
+                    "pass non_params_stoch_sparse or params_stoch_sparse when loading "
+                    "with model_load_path."
+                )
             model_dict = load_model_dict(
                 model_config=model_config,
                 model_specs=model_specs,
@@ -125,7 +139,6 @@ class setup_model:
                 shock_functions=shock_functions,
                 continuous_grid_functions=continuous_grid_functions,
                 path=model_load_path,
-                use_stochastic_sparsity=use_stochastic_sparsity,
             )
         elif model_save_path is not None:
             model_dict = create_model_dict_and_save(
@@ -140,7 +153,8 @@ class setup_model:
                 continuous_grid_functions=continuous_grid_functions,
                 path=model_save_path,
                 debug_info=debug_info,
-                use_stochastic_sparsity=use_stochastic_sparsity,
+                non_params_stoch_sparse=non_params_stoch_sparse,
+                params_stoch_sparse=params_stoch_sparse,
             )
         else:
             model_dict = create_model_dict(
@@ -154,7 +168,8 @@ class setup_model:
                 shock_functions=shock_functions,
                 continuous_grid_functions=continuous_grid_functions,
                 debug_info=debug_info,
-                use_stochastic_sparsity=use_stochastic_sparsity,
+                non_params_stoch_sparse=non_params_stoch_sparse,
+                params_stoch_sparse=params_stoch_sparse,
             )
 
         self.model_specs = jax.tree_util.tree_map(try_jax_array, model_specs)

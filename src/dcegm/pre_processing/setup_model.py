@@ -10,6 +10,7 @@ from dcegm.pre_processing.batches.batch_creation import (
 )
 from dcegm.pre_processing.check_model_config import check_model_config_and_process
 from dcegm.pre_processing.check_model_specs import extract_model_specs_info
+from dcegm.pre_processing.check_params import process_params
 from dcegm.pre_processing.model_functions.process_model_functions import (
     process_model_functions_and_extract_info,
     process_sparsity_condition,
@@ -24,6 +25,8 @@ from dcegm.pre_processing.model_structure.continuous_state_grids import (
 from dcegm.pre_processing.model_structure.model_structure import create_model_structure
 from dcegm.pre_processing.model_structure.state_space import create_state_space
 from dcegm.pre_processing.model_structure.stochastic_states import (
+    check_reachable_children_valid,
+    compute_stochastic_support,
     create_sparse_stochastic_trans_map,
     create_stochastic_state_mapping,
 )
@@ -44,7 +47,8 @@ def create_model_dict(
     shock_functions: Dict[str, Callable] = None,
     continuous_grid_functions: Dict[str, Callable] = None,
     debug_info: str = None,
-    use_stochastic_sparsity=False,
+    non_params_stoch_sparse: bool = False,
+    params_stoch_sparse: Dict = None,
 ):
     """Set up the model for dcegm.
 
@@ -119,7 +123,32 @@ def create_model_dict(
         continuous_grid_functions=model_funcs["continuous_grid_functions"],
     )
 
+    # Support of the stochastic transitions. Without sparsity every child is kept
+    # and none is zero, so every child must be a valid or proxied state.
+    stochastic_support = compute_stochastic_support(
+        model_structure=model_structure,
+        model_funcs=model_funcs,
+        model_config_processed=model_config_processed,
+        non_params_stoch_sparse=non_params_stoch_sparse,
+        params_stoch_sparse=process_params_stoch_sparse(
+            params_stoch_sparse=params_stoch_sparse,
+            params_check_info=model_config_processed["params_check_info"],
+        ),
+    )
+    check_reachable_children_valid(
+        model_structure=model_structure,
+        support=stochastic_support,
+        n_periods=model_config_processed["n_periods"],
+    )
+
+    # Stored with the model, so a loaded model rebuilds the same sparse map without
+    # evaluating the transitions (and without params).
+    use_stochastic_sparsity = non_params_stoch_sparse or params_stoch_sparse is not None
+    model_structure["stochastic_sparsity"] = use_stochastic_sparsity
     if use_stochastic_sparsity:
+        model_structure["stochastic_sparse_keep"] = {
+            name: support["keep"] for name, support in stochastic_support.items()
+        }
         n_stochastic_original = model_structure[
             "map_state_choice_to_child_states"
         ].shape[1]
@@ -133,6 +162,7 @@ def create_model_dict(
             model_structure=model_structure,
             model_funcs=model_funcs,
             model_config_processed=model_config_processed,
+            keep_by_state=model_structure["stochastic_sparse_keep"],
             from_saved=False,
         )
         n_sparse = model_structure["map_state_choice_to_child_states"].shape[1]
@@ -191,7 +221,8 @@ def create_model_dict_and_save(
     continuous_grid_functions: Dict[str, Callable] = None,
     path: str = "model.pkl",
     debug_info=None,
-    use_stochastic_sparsity=False,
+    non_params_stoch_sparse: bool = False,
+    params_stoch_sparse: Dict = None,
 ):
     """Set up the model and save.
 
@@ -211,7 +242,8 @@ def create_model_dict_and_save(
         shock_functions=shock_functions,
         continuous_grid_functions=continuous_grid_functions,
         debug_info=debug_info,
-        use_stochastic_sparsity=use_stochastic_sparsity,
+        non_params_stoch_sparse=non_params_stoch_sparse,
+        params_stoch_sparse=params_stoch_sparse,
     )
 
     dict_to_save = {
@@ -234,9 +266,12 @@ def load_model_dict(
     shock_functions: Dict[str, Callable] = None,
     continuous_grid_functions: Dict[str, Callable] = None,
     path: str = "model.pkl",
-    use_stochastic_sparsity=False,
 ):
-    """Load the model from file."""
+    """Load the model from file.
+
+    The stochastic sparsity is read from the saved model structure.
+
+    """
     model = pickle.load(open(path, "rb"))
 
     model["model_config"] = check_model_config_and_process(model_config)
@@ -292,7 +327,8 @@ def load_model_dict(
     }
 
     # Save full and then create sparsity
-    if use_stochastic_sparsity:
+    # The sparsity the model was built with is stored with it.
+    if model["model_structure"]["stochastic_sparsity"]:
         (
             model["model_funcs"]["compute_stochastic_transition_vec"],
             model["model_funcs"]["sparse_processed_stochastic_funcs"],
@@ -300,6 +336,7 @@ def load_model_dict(
             model_structure=model["model_structure"],
             model_funcs=model["model_funcs"],
             model_config_processed=model["model_config"],
+            keep_by_state=model["model_structure"]["stochastic_sparse_keep"],
             from_saved=True,
         )
 
@@ -327,3 +364,14 @@ def process_debug_string(
 
     else:
         raise ValueError("The requested debug output is not implemented.")
+
+
+def process_params_stoch_sparse(params_stoch_sparse, params_check_info):
+    """Check the params for the stochastic sparsity like the params of a solve.
+
+    ``None`` means transitions with params stay dense.
+
+    """
+    if params_stoch_sparse is None:
+        return None
+    return process_params(params_stoch_sparse, params_check_info=params_check_info)

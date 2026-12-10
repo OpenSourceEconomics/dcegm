@@ -186,27 +186,10 @@ def create_state_choice_space_and_child_state_mapping(
                         f"Please check the possible state values in the state space definition."
                     )
 
-                invalid_child_state_idxs = np.where(child_idxs == invalid_indexer_idx)[
-                    0
-                ]
-                if len(invalid_child_state_idxs) > 0:
-                    invalid_child_state_example = np.array(states_next_tuple).T[
-                        invalid_child_state_idxs[0]
-                    ]
-                    invalid_child_state_dict = {
-                        key: invalid_child_state_example[i]
-                        for i, key in enumerate(discrete_states_names)
-                    }
-                    warnings.warn(
-                        f"\n\n The state \n\n{invalid_child_state_dict}\n\n is a child state of "
-                        f"the state \n\n{this_period_state}\n\n with choice: {choice}.\n\n "
-                        f"It is also declared invalid by the sparsity condition. Please "
-                        f"remember, that if a state is invalid because it can't be reached by the deterministic"
-                        f"update of states, this has to be reflected in the state space function next_period_deterministic_state."
-                        f"If its stochastic state realization is invalid, this state has to be proxied to another state"
-                        f"by the sparsity condition."
-                    )
-
+                # Invalid children stay as the sentinel index. They are allowed
+                # only if reached with probability exactly zero, which is checked
+                # once the support of the stochastic transitions is known
+                # (check_reachable_children_valid).
                 map_state_choice_to_child_states[idx, :] = child_idxs
                 map_state_choice_to_child_states_actual[idx, :] = (
                     map_state_to_index_incl_proxies[states_next_tuple]
@@ -325,20 +308,22 @@ def test_child_state_mapping(
     state_space_indexer_dtype = map_state_choice_to_child_states.dtype
     invalid_state_space_idx = np.iinfo(state_space_indexer_dtype).max
 
-    if np.any(idxs_child_states == invalid_state_space_idx):
-        # Get row axis of child states that are invalid
-        invalid_child_states = np.unique(
-            np.where(idxs_child_states == invalid_state_space_idx)[0]
-        )
-        invalid_state_choices_example = state_choice_space[invalid_child_states[0]]
+    # Invalid children are allowed here (see check_reachable_children_valid), but
+    # not if every stochastic realization is invalid: then the deterministic
+    # update leads to an invalid state.
+    all_children_invalid = np.all(idxs_child_states == invalid_state_space_idx, axis=1)
+    if np.any(all_children_invalid):
+        invalid_state_choices_example = state_choice_space[
+            state_choices_idxs_wo_last[np.flatnonzero(all_children_invalid)[0]]
+        ]
         example_dict = {
             key: invalid_state_choices_example[i]
             for i, key in enumerate(discrete_states_names)
         }
         example_dict["choice"] = invalid_state_choices_example[-1]
         raise ValueError(
-            f"\n\n\n\n Some state-choice combinations have invalid child "
-            f"states. Please update accordingly the deterministic law of motion or"
+            f"\n\n\n\n Some state-choice combinations have only invalid child "
+            f"states. Please update accordingly the deterministic law of motion or "
             f"the proxy function."
             f"\n \n An example of a combination of state and choice with "
             f"invalid child states is: \n \n"

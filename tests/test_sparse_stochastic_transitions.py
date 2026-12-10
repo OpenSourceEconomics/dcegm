@@ -160,7 +160,7 @@ def test_sparse_stochastic_transitions():
         utility_functions_final_period=create_final_period_utility_function_dict(),
         budget_constraint=budget_constraint,
         stochastic_states_transitions=stochastic_state_transitions,
-        use_stochastic_sparsity=False,
+        non_params_stoch_sparse=False,
     )
 
     # Set up with saving and also with loading:
@@ -174,7 +174,7 @@ def test_sparse_stochastic_transitions():
         budget_constraint=budget_constraint,
         stochastic_states_transitions=stochastic_state_transitions,
         model_save_path="model_stoch_sparse.pkl",
-        use_stochastic_sparsity=True,
+        non_params_stoch_sparse=True,
     )
 
     model_3 = dcegm.setup_model(
@@ -186,7 +186,6 @@ def test_sparse_stochastic_transitions():
         budget_constraint=budget_constraint,
         stochastic_states_transitions=stochastic_state_transitions,
         model_load_path="model_stoch_sparse.pkl",
-        use_stochastic_sparsity=True,
     )
 
     # Solve both models
