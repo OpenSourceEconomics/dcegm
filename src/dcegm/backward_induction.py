@@ -1,5 +1,6 @@
 """Interface for the DC-EGM algorithm."""
 
+from functools import partial
 from typing import Any, Callable, Dict, Tuple
 
 import jax
@@ -21,6 +22,29 @@ def backward_induction(
     batch_info: Dict[str, Any],
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Do backward induction and solve for optimal policy and value function.
+
+    Structure of the solve. Backward induction runs from the final period back to
+    period 0, so the final period is filled first and period 0 last:
+
+    1. ``create_solution_container`` allocates the three arrays that are threaded
+       through everything below as the scan *carry*:
+       ``(value_solved, policy_solved, endog_grid_solved)``, each indexed by
+       state-choice with shape ``(n_state_choices,
+       n_continuous_state_combinations, n_total_wealth_grid)``.
+       ``endog_grid_solved`` is ``None`` when ``skip_endog_grid_storage`` is True
+       (the third carry element is then an empty pytree slot).
+    2. ``solve_last_two_periods`` fills the final period (analytic -- everything is
+       consumed) and the second-to-last one, which is also special because policy and value
+       in child states are not interpolated and solved directly (last period - consume all).
+    3. The remaining periods run through one ``jax.lax.scan`` per *segment*, with
+       ``solve_single_period`` as the body. Its ``xs`` is the per-batch slice of
+       ``batch_info``; see that function's docstring for what each entry is. Every
+       iteration reads its children out of the carry and writes its own rows back
+       in, which is why batches must be ordered so a state-choice's children are
+       always solved earlier.
+
+    A segment whose batches do not evenly divide its state-choices has a leftover
+    batch, applied once after the scan (``batches_cover_all`` is False).
 
     Args:
         params (dict): Dictionary containing the model parameters.
@@ -51,10 +75,9 @@ def backward_induction(
         income_shock_draws_unscaled * income_shock_std + income_shock_mean
     )
 
-    # Infer n_continuous_state_combinations from model structure
-    n_continuous_state_combinations = model_structure["continuous_state_space"][
-        next(iter(model_structure["continuous_state_space"]))
-    ].shape[0]
+    n_continuous_state_combinations = continuous_states_info[
+        "n_continuous_state_combinations"
+    ]
 
     (
         value_solved,
@@ -68,6 +91,13 @@ def backward_induction(
         store_endog_grid=not skip_endog_grid_storage,
     )
 
+    # The second last period and every segment have their own transition function
+    # (their sparse child maps have their own width, create_comp_stoch_trans_vec).
+    model_funcs_second_last = {
+        **model_funcs,
+        "comp_stoch_trans_vec": model_funcs["comp_stoch_trans_vec_second_last"],
+    }
+
     # Solve the last two periods using lambda to capture static arguments
     solve_last_two_period_jit = jax.jit(
         lambda params_inner, shocks_scaled, weights, val_solved, pol_solved, endog_solved: solve_last_two_periods(
@@ -76,7 +106,7 @@ def backward_induction(
             model_structure=model_structure,
             income_shocks_scaled=shocks_scaled,
             income_shock_weights=weights,
-            model_funcs=model_funcs,
+            model_funcs=model_funcs_second_last,
             upper_envelope_method=model_config["upper_envelope"]["method"],
             skip_endog_grid_storage=skip_endog_grid_storage,
             last_two_period_batch_info=batch_info["last_two_period_info"],
@@ -104,23 +134,26 @@ def backward_induction(
     if batch_info["two_period_model"]:
         return value_solved, policy_solved, endog_grid_solved
 
-    # Create JIT-compiled single period solver using lambda
-    partial_single_period = lambda carry, xs: solve_single_period(
-        carry=carry,
-        xs=xs,
-        params=params,
-        continuous_grids_info=continuous_states_info,
-        continuous_state_space=model_structure["continuous_state_space"],
-        income_shocks_scaled=income_shocks_scaled,
-        model_funcs=model_funcs,
-        income_shock_weights=income_shock_weights,
-        upper_envelope_method=model_config["upper_envelope"]["method"],
-        skip_endog_grid_storage=skip_endog_grid_storage,
-        debug_info=None,
-    )
-
     for id_segment in range(batch_info["n_segments"]):
         segment_info = batch_info[f"batches_info_segment_{id_segment}"]
+        model_funcs_segment = {
+            **model_funcs,
+            "comp_stoch_trans_vec": model_funcs["comp_stoch_trans_vec_by_segment"][
+                id_segment
+            ],
+        }
+        partial_single_period = partial(
+            solve_single_period,
+            params=params,
+            continuous_grids_info=continuous_states_info,
+            state_choice_space_dict=model_structure["state_choice_space_dict"],
+            income_shocks_scaled=income_shocks_scaled,
+            model_funcs=model_funcs_segment,
+            income_shock_weights=income_shock_weights,
+            upper_envelope_method=model_config["upper_envelope"]["method"],
+            skip_endog_grid_storage=skip_endog_grid_storage,
+            debug_info=None,
+        )
 
         carry_start = (
             value_solved,
@@ -139,6 +172,7 @@ def backward_induction(
                 segment_info["child_states_idxs"],
                 segment_info["state_choices"],
                 segment_info["state_choices_childs"],
+                segment_info["law_of_motion_arrays"],
             ),
         )
 
@@ -154,6 +188,7 @@ def backward_induction(
                     last_batch_info["child_states_idxs"],
                     last_batch_info["state_choices"],
                     last_batch_info["state_choices_childs"],
+                    last_batch_info["law_of_motion_arrays"],
                 ),
             )
 

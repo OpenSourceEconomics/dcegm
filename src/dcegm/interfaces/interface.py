@@ -1,7 +1,10 @@
 """Interface functions."""
 
+import inspect
+
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pandas as pd
 from jax import numpy as jnp
 
@@ -14,7 +17,10 @@ from dcegm.interpolation.interp_interfaces import (
     interpolate_policy_for_state_and_choice,
     interpolate_value_for_state_and_choice,
 )
-from dcegm.pre_processing.sol_container import broadcast_dj_wealth_grid
+from dcegm.pre_processing.model_structure.stochastic_states import (
+    SUPPORT_BLOCK_SIZE,
+    create_eval_on_own_grid,
+)
 
 
 def get_n_state_choice_period(model_structure):
@@ -34,6 +40,24 @@ def get_n_state_choice_period(model_structure):
         .value_counts()
         .sort_index()
     )
+
+
+def _endog_grid_placeholder(shape):
+    """A stand-in for the endogenous grid when it is not stored.
+
+    Under ``skip_endog_grid_storage`` the endogenous grid is never written: every
+    state-choice's "endogenous" grid is by construction its fixed
+    Druedahl-Jorgensen wealth grid, which each reader recomputes from that
+    state-choice's own identity (``_dj_wealth_grid_for_state_choice`` and
+    ``_interp_policy_and_value_multidim_dj_for_state_choice`` in
+    ``interpolation/interp_interfaces.py``).
+
+    So nothing downstream reads these values -- only the shape matters, to keep the
+    ``in_axes=None`` contract of the vmaps below, which must not batch the wealth
+    grid over the (possibly large) query dimension.
+
+    """
+    return jnp.zeros(shape)
 
 
 def policy_and_value_for_states_and_choices(
@@ -93,10 +117,8 @@ def policy_and_value_for_states_and_choices(
         # DJ-constant: never batch the wealth grid over the (possibly large) query
         # dimension. Broadcast only across the (small) continuous combo axis and let
         # vmap treat it as invariant via in_axes=None.
-        endog_grid_state_choice = broadcast_dj_wealth_grid(
-            model_config["continuous_states_info"],
-            (value_grid_state_choice.shape[1],)
-            + model_config["continuous_states_info"]["dj_wealth_grid"].shape,
+        endog_grid_state_choice = _endog_grid_placeholder(
+            value_grid_state_choice.shape[1:]
         )
         endog_grid_in_axes = None
     else:
@@ -170,10 +192,8 @@ def value_for_state_and_choice(
         fill_value=jnp.nan,
     )
     if model_config["upper_envelope"]["skip_endog_grid_storage"]:
-        endog_grid_state_choice = broadcast_dj_wealth_grid(
-            model_config["continuous_states_info"],
-            (value_grid_state_choice.shape[1],)
-            + model_config["continuous_states_info"]["dj_wealth_grid"].shape,
+        endog_grid_state_choice = _endog_grid_placeholder(
+            value_grid_state_choice.shape[1:]
         )
         endog_grid_in_axes = None
     else:
@@ -250,10 +270,8 @@ def policy_for_state_choice_vec(
         fill_value=jnp.nan,
     )
     if model_config["upper_envelope"]["skip_endog_grid_storage"]:
-        endog_grid_state_choice = broadcast_dj_wealth_grid(
-            model_config["continuous_states_info"],
-            (value_grid_state_choice.shape[1],)
-            + model_config["continuous_states_info"]["dj_wealth_grid"].shape,
+        endog_grid_state_choice = _endog_grid_placeholder(
+            value_grid_state_choice.shape[1:]
         )
         endog_grid_in_axes = None
     else:
@@ -283,102 +301,161 @@ def policy_for_state_choice_vec(
 
 
 def validate_stochastic_transition(params, model_config, model_funcs, model_structure):
-    """Validate the exogenous processes in the model.
+    """Validate the stochastic transitions at params.
 
-    This function checks that transition probabilities for each exogenous
-    process are non-negative, sum to 1, and have the correct dimensionality.
-    It raises a ValueError if any checks fail.
+    For every stochastic state and every state-choice, the transition must be a
+    probability vector: float, non-negative, at most 1, one entry per value of the
+    state, summing to 1. Transitions taking an additional continuous state are
+    checked on each state-choice's own continuous grid, where the solution evaluates
+    them.
+
+    With stochastic sparsity, a transition with params must also put no mass outside
+    the support stored with the model (``stochastic_sparse_keep``): those children
+    are dropped from the solution and may be deleted from the state space. This
+    catches params far from ``params_stoch_sparse``, for example a probability that
+    is exactly zero by construction at ``params_stoch_sparse`` but not at params.
 
     Args:
-        model (dict): A dictionary representing the model. Must contain
-            'model_funcs' with 'processed_stochastic_funcs', 'model_structure'
-            with 'state_choice_space_dict', and relevant 'options' keys.
-        params (dict): Dictionary containing the model parameters.
+        params (dict): Processed model parameters.
+        model_config (dict): Processed model config.
+        model_funcs (dict): Model functions with ``processed_stochastic_funcs`` and
+            ``continuous_grid_functions``.
+        model_structure (dict): Model structure with ``state_choice_space_dict``.
 
     Returns:
-        bool: True if all exogenous processes are valid; otherwise, a
-        ValueError is raised.
+        bool: True if all stochastic transitions are valid; otherwise a ValueError
+        is raised.
 
     """
-    transition_funcs_processed = model_funcs["processed_stochastic_funcs"]
     state_choice_space_dict = model_structure["state_choice_space_dict"]
+    n_state_choices = model_structure["state_choice_space"].shape[0]
+    additional_continuous_state_names = model_config["continuous_states_info"][
+        "additional_continuous_state_names"
+    ]
+    use_stochastic_sparsity = model_structure["stochastic_sparsity"]
 
-    for name, func in transition_funcs_processed.items():
-        # Sum transition probabilities for each state-choice combination
-        all_transitions = jax.vmap(stochastic_transition_vec, in_axes=(0, None, None))(
-            state_choice_space_dict, func, params
+    for name, func in model_funcs["processed_stochastic_funcs"].items():
+        n_values = len(model_config["stochastic_states"][name])
+        signature = inspect.signature(func).parameters
+        has_params = "params" in signature
+        has_continuous = any(
+            state_name in signature for state_name in additional_continuous_state_names
         )
-        summed_transitions = jnp.sum(all_transitions, axis=1)
-
-        # Check dtype
-        if summed_transitions.dtype != jnp.float64:
-            raise ValueError(
-                f"Stochastic state {name} does not return float "
-                f"transition probabilities. Got {summed_transitions.dtype}"
-            )
-
-        # Check non-negativity
-        if not (all_transitions >= 0).all():
-            raise ValueError(
-                f"Stochastic state {name} returns one or more negative "
-                f"transition probabilities. An example state choice "
-                f"combination is \n\n{pd.Series(state_choice_space_dict).iloc[0]}"
-                f"\n\nwith transitions {all_transitions[0]}"
-            )
-
-        # Check <= 1
-        if not (all_transitions <= 1).all():
-            raise ValueError(
-                f"Stochastic state {name} returns one or more transition "
-                f"probabilities > 1. An example state choice combination is "
-                f"\n\n{pd.Series(state_choice_space_dict).iloc[0]}"
-                f"\n\nwith transitions {all_transitions[0]}"
-            )
-
-        # Check the number of transitions
-        n_states = len(model_config["stochastic_states"][name])
-        if all_transitions.shape[1] != n_states:
-            raise ValueError(
-                f"Stochastic state {name} does not return the correct "
-                f"number of transitions. Expected {n_states}, got "
-                f"{all_transitions.shape[1]}."
-            )
-
-        # Check sum to 1
-        bool_equal_1 = jnp.isclose(
-            summed_transitions, jnp.ones_like(summed_transitions)
+        check_support = use_stochastic_sparsity and has_params
+        eval_one = create_eval_on_own_grid(
+            trans_func=func,
+            has_params=has_params,
+            has_continuous=has_continuous,
+            continuous_grid_functions=model_funcs["continuous_grid_functions"],
+            additional_continuous_state_names=additional_continuous_state_names,
         )
-        if not bool_equal_1.all():
-            not_true = jnp.where(~bool_equal_1)[0][0]
-            example_state_choice = {
-                key: int(value[not_true])
-                for key, value in state_choice_space_dict.items()
+        eval_block_vmapped = jax.vmap(eval_one, in_axes=(0, None))
+        eval_block = jax.jit(eval_block_vmapped)
+
+        for start in range(0, n_state_choices, SUPPORT_BLOCK_SIZE):
+            stop = min(start + SUPPORT_BLOCK_SIZE, n_state_choices)
+            block = {
+                key: var[start:stop] for key, var in state_choice_space_dict.items()
             }
-            raise ValueError(
-                f"Stochastic state {name} transition probabilities "
-                f"do not sum to 1. An example state choice combination is "
-                f"\n\n{pd.Series(example_state_choice)}"
-                f"\n\nwith summed transitions {summed_transitions[not_true]}"
-                f"\n\nand transitions {all_transitions[not_true]}"
+            # Shape (n_block, n_grid_points, n_values)
+            probs = eval_block(block, params)
+            if check_support:
+                outside_support = ~model_structure["stochastic_sparse_keep"][name][
+                    start:stop
+                ]
+            else:
+                outside_support = None
+            _check_transition_block(
+                name=name,
+                probs=probs,
+                n_values=n_values,
+                outside_support=outside_support,
+                state_choice_space_dict=state_choice_space_dict,
+                start=start,
             )
 
     return True
 
 
-def stochastic_transition_vec(state_choice_vec_dict, func, params):
-    """Evaluate the exogenous function for a given state-choice vector and params.
+def _check_transition_block(
+    name, probs, n_values, outside_support, state_choice_space_dict, start
+):
+    """Raise if a block of transitions is not a valid probability vector."""
+    if probs.dtype != jnp.float64:
+        raise ValueError(
+            f"Stochastic state {name} does not return float "
+            f"transition probabilities. Got {probs.dtype}"
+        )
 
-    Args:
-        state_choice_vec_dict (dict): Dictionary containing state-choice values.
-        func (Callable): Stochastic state transition function to be evaluated.
-        params (dict): Dictionary of model parameters.
+    if probs.shape[-1] != n_values:
+        raise ValueError(
+            f"Stochastic state {name} does not return the correct "
+            f"number of transitions. Expected {n_values}, got {probs.shape[-1]}."
+        )
 
-    Returns:
-        jnp.ndarray or float: The exogenous process outcomes for the given
-        state-choice combination and parameters.
+    probs = np.asarray(probs)
+    negative = np.any(probs < 0, axis=(1, 2))
+    if negative.any():
+        _raise_with_example(
+            f"Stochastic state {name} returns one or more negative "
+            f"transition probabilities.",
+            probs,
+            negative,
+            state_choice_space_dict,
+            start,
+        )
 
-    """
-    return func(**state_choice_vec_dict, params=params)
+    above_one = np.any(probs > 1, axis=(1, 2))
+    if above_one.any():
+        _raise_with_example(
+            f"Stochastic state {name} returns one or more transition "
+            f"probabilities > 1.",
+            probs,
+            above_one,
+            state_choice_space_dict,
+            start,
+        )
+
+    summed = probs.sum(axis=2)
+    not_one = ~np.all(np.isclose(summed, 1), axis=1)
+    if not_one.any():
+        _raise_with_example(
+            f"Stochastic state {name} transition probabilities do not sum to 1.",
+            probs,
+            not_one,
+            state_choice_space_dict,
+            start,
+        )
+
+    if outside_support is not None:
+        mass_outside = np.any((probs > 0) & outside_support[:, None, :], axis=(1, 2))
+        if mass_outside.any():
+            _raise_with_example(
+                f"Stochastic state {name} puts mass outside the support stored "
+                f"with the model. The support was computed at params_stoch_sparse, "
+                f"where these probabilities are zero by construction. Rebuild the "
+                f"model with params_stoch_sparse closer to these params, or proxy "
+                f"the children instead of deleting them.",
+                probs,
+                mass_outside,
+                state_choice_space_dict,
+                start,
+            )
+
+
+def _raise_with_example(message, probs, failed, state_choice_space_dict, start):
+    """Raise ``message`` with the first failing state-choice of the block."""
+    first_failed = np.flatnonzero(failed)[0]
+    example_state_choice = {
+        key: int(value[start + first_failed])
+        for key, value in state_choice_space_dict.items()
+    }
+    raise ValueError(
+        f"{message} An example state choice combination is "
+        f"\n\n{pd.Series(example_state_choice)}"
+        f"\n\nwith transitions (one row per continuous grid point)"
+        f"\n{probs[first_failed]}"
+    )
 
 
 def choice_values_for_states(
@@ -401,9 +478,7 @@ def choice_values_for_states(
     if model_config["upper_envelope"]["skip_endog_grid_storage"]:
         # Broadcast only across the combo axis, never across the (states, choices)
         # batch axes that the double vmap below maps over.
-        endog_grid_states = broadcast_dj_wealth_grid(
-            model_config["continuous_states_info"], value_grid_states.shape[2:]
-        )
+        endog_grid_states = _endog_grid_placeholder(value_grid_states.shape[2:])
         endog_grid_in_axes = None
     else:
         endog_grid_states = jnp.take(
@@ -477,9 +552,7 @@ def choice_policies_for_states(
         fill_value=jnp.nan,
     )
     if model_config["upper_envelope"]["skip_endog_grid_storage"]:
-        endog_grid_states = broadcast_dj_wealth_grid(
-            model_config["continuous_states_info"], value_grid_states.shape[2:]
-        )
+        endog_grid_states = _endog_grid_placeholder(value_grid_states.shape[2:])
         endog_grid_in_axes = None
     else:
         endog_grid_states = jnp.take(

@@ -10,6 +10,7 @@ from typing import Dict
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pandas as pd
 from jax import vmap
 
 from dcegm.backward_induction import backward_induction
@@ -130,6 +131,9 @@ def create_choice_prob_function(
     return_weight_func,
 ):
     if unobserved_state_specs is None:
+        check_observed_states_valid(
+            possible_states=[observed_states], model_structure=model_structure
+        )
         choice_prob_func, data_from_observed_states = (
             create_partial_choice_prob_calculation(
                 observed_states=observed_states,
@@ -230,6 +234,10 @@ def create_choice_prob_func_unobserved_states(
         # Now overwrite existing lists
         possible_states = new_possible_states
         weighting_vars_for_possible_states = new_weighting_vars_for_possible_states
+
+    check_observed_states_valid(
+        possible_states=possible_states, model_structure=model_structure
+    )
 
     # Generate container for additional reweighting observed variables
     # As for these the weight function is called 2 times, we need to half the weight later
@@ -338,6 +346,55 @@ def create_choice_prob_func_unobserved_states(
         return choice_prob_func, data_for_unobserved_states
 
 
+def check_observed_states_valid(possible_states, model_structure):
+    """Raise if an observation is in a state that is not in the state space.
+
+    A state is in the state space if it is valid or proxied. States deleted in
+    ``sparsity_condition`` (``False``) and invalid states have no state-choice: their
+    choice probability is NaN and the observation would silently drop out of the
+    likelihood. Children dropped from the solve only by the sparsity threshold are still
+    states of the state space and pass.
+
+    With unobserved states, ``possible_states`` holds one dict per combination of the
+    unobserved values. A combination may be outside the state space (it adds nothing to
+    the choice probability), but every observation needs at least one combination in it.
+
+    """
+    map_state_choice_to_index = np.asarray(
+        model_structure["map_state_choice_to_index_with_proxy"]
+    )
+    invalid_idx = np.iinfo(map_state_choice_to_index.dtype).max
+    discrete_states_names = model_structure["discrete_states_names"]
+
+    in_state_space_any = None
+    for states in possible_states:
+        state_values = tuple(np.asarray(states[name]) for name in discrete_states_names)
+        # Shape (n_obs, n_choices). A state is outside if it has no choice.
+        state_choice_idxs = map_state_choice_to_index[state_values]
+        in_state_space = np.any(state_choice_idxs != invalid_idx, axis=-1)
+        if in_state_space_any is None:
+            in_state_space_any = in_state_space
+        else:
+            in_state_space_any = in_state_space_any | in_state_space
+
+    if in_state_space_any.all():
+        return
+
+    first_outside = np.flatnonzero(~in_state_space_any)[0]
+    example_state = {
+        name: int(np.asarray(possible_states[0][name])[first_outside])
+        for name in discrete_states_names
+    }
+    raise ValueError(
+        f"{int((~in_state_space_any).sum())} observations are in a state that is "
+        f"not in the state space (deleted in sparsity_condition or invalid); with "
+        f"unobserved states, for every combination. Either the data or the "
+        f"sparsity condition is wrong. The first is observation {first_outside}, "
+        f"with state"
+        f"\n\n{pd.Series(example_state)}"
+    )
+
+
 def create_partial_choice_prob_calculation(
     observed_states,
     observed_choices,
@@ -371,6 +428,7 @@ def create_partial_choice_prob_calculation(
             state_choice_indexes=data_from_observed[2],
             model_config=model_config,
             model_funcs=model_funcs,
+            model_structure=model_structure,
         )
 
     return partial_choice_prob_func, data_from_observed_wrapped
@@ -385,6 +443,7 @@ def calc_choice_prob_for_state_choices(
     state_choice_indexes,
     model_config,
     model_funcs,
+    model_structure,
 ):
     """This function interpolates the policy and value function for all agents.
 
@@ -400,6 +459,7 @@ def calc_choice_prob_for_state_choices(
         states=states,
         model_config=model_config,
         model_funcs=model_funcs,
+        model_structure=model_structure,
     )
     choice_probs = jnp.take_along_axis(
         choice_prob_across_choices, choices[:, None], axis=1
@@ -415,6 +475,7 @@ def calc_choice_probs_for_states(
     states,
     model_config,
     model_funcs,
+    model_structure,
 ):
     choice_values_per_state = choice_values_for_states(
         value_solved=value_solved,
@@ -424,6 +485,7 @@ def calc_choice_probs_for_states(
         states=states,
         model_config=model_config,
         model_funcs=model_funcs,
+        model_structure=model_structure,
     )
 
     if model_funcs["taste_shock_function"]["taste_shock_scale_is_scalar"]:
