@@ -200,7 +200,7 @@ def compute_stochastic_support(
             }
             continue
 
-        eval_one = _create_eval_on_own_grid(
+        eval_one = create_eval_on_own_grid(
             trans_func=trans_func,
             has_params=has_params,
             has_continuous=has_continuous,
@@ -239,7 +239,7 @@ def compute_stochastic_support(
     return support
 
 
-def _create_eval_on_own_grid(
+def create_eval_on_own_grid(
     trans_func,
     has_params,
     has_continuous,

@@ -34,7 +34,10 @@ from dcegm.pre_processing.setup_model import (
     load_model_dict,
 )
 from dcegm.pre_processing.shared import try_jax_array
-from dcegm.simulation.sim_utils import create_simulation_df
+from dcegm.simulation.sim_utils import (
+    check_simulated_states_valid,
+    create_simulation_df,
+)
 from dcegm.simulation.simulate import simulate_all_periods
 
 
@@ -328,6 +331,7 @@ class setup_model:
             alt_model_funcs_sim=self.alternative_sim_funcs,
         )
 
+        check_simulated_states_valid(sim_dict, self.model_structure)
         sim_df = create_simulation_df(sim_dict)
         return sim_df
 
@@ -494,6 +498,7 @@ class setup_model:
             sim_dict = solve_simulate_func(
                 params, model_structure_for_jit, batch_info_for_jit
             )
+            check_simulated_states_valid(sim_dict, self.model_structure)
             df = create_simulation_df(sim_dict)
             return df
 
@@ -562,7 +567,12 @@ class setup_model:
 
         Verifies, for each exogenous (stochastic) process and every state it
         is evaluated at, that the transition probabilities are non-negative,
-        sum to one, and have the expected dimensionality.
+        sum to one, and have the expected dimensionality. Transitions with an
+        additional continuous state are checked on each state-choice's own grid.
+        With stochastic sparsity, transitions with params must put no mass
+        outside the support stored with the model. Use it for params far from
+        ``params_stoch_sparse``, e.g. after an estimation. It is not run by
+        ``solve``.
 
         Args:
             params: Model parameters, in any form ``process_params`` accepts.
@@ -572,8 +582,9 @@ class setup_model:
             ``ValueError`` is raised by ``validate_stochastic_transition``.
 
         """
+        params_processed = process_params(params, self.params_check_info)
         return validate_stochastic_transition(
-            params=params,
+            params=params_processed,
             model_structure=self.model_structure,
             model_config=self.model_config,
             model_funcs=self.model_funcs,

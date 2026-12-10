@@ -25,6 +25,28 @@ Tests:
   but not zero; the child is dropped from the child map, but the simulation can
   still reach it. Deleting it makes building the model raise the same
   ``ValueError`` (reachable child is an invalid state).
+- ``test_mass_outside_support_raises``: transition with params that is zero
+  for ``s == 2`` at ``params_stoch_sparse`` and at its perturbed copies, but not at
+  params far from them. The child is deleted. ``validate_exogenous`` passes at
+  ``params_stoch_sparse`` and raises a ``ValueError`` ("mass outside the support")
+  at the far params.
+- ``test_simulation_into_deleted_state_raises``: the model of the previous test,
+  simulated at ``params_stoch_sparse`` and at the far params, via ``simulate``,
+  ``solve_and_simulate`` and ``get_solve_and_simulate_func``. At
+  ``params_stoch_sparse`` no agent reaches ``s == 2``. At the far params agents are
+  drawn into the deleted state, so each of the three raises a ``ValueError`` ("not
+  in the state space") after the simulation.
+- ``test_likelihood_observed_state_deleted_raises``: building the likelihood
+  (``create_experimental_ll_func``) with observations in valid states works and
+  gives finite contributions. An observation in the deleted state ``s == 2`` makes
+  building it raise a ``ValueError`` ("not in the state space").
+- ``test_likelihood_unobserved_state_needs_one_valid_combination``: ``s`` is
+  unobserved for some observations. Integrating over all values of ``s`` works,
+  although ``s == 2`` is deleted. If the only value integrated over is the deleted
+  ``s == 2``, building the likelihood raises the same ``ValueError``.
+- ``test_setup_validates_at_params_stoch_sparse``: with ``params_stoch_sparse``,
+  building the model validates the transitions at these params. A transition that
+  does not sum to 1 makes building raise a ``ValueError`` ("do not sum to 1").
 - ``test_saved_model_keeps_support``: the support is stored with a saved model; the
   loaded model gives the same solution. Passing ``params_stoch_sparse`` together
   with ``model_load_path`` raises a ``ValueError`` in ``setup_model``: the sparsity
@@ -177,6 +199,131 @@ def test_below_threshold_is_dropped_but_not_deletable():
     assert not support[:, 2].any()
     with pytest.raises(ValueError, match="exactly zero"):
         _setup(prob_s_below_threshold, sparsity_delete, non_params_stoch_sparse=True)
+
+
+def prob_s_far_params(s, params):
+    """2 is reached only for s_to_2 above 1, far from PARAMS (s_to_2 = 0)."""
+    prob_2 = 0.1 * jnp.maximum(params["s_to_2"] - 1, 0)
+    return jnp.array([0.5, 0.5 - prob_2, prob_2])
+
+
+def test_mass_outside_support_raises():
+    model = _setup(prob_s_far_params, sparsity_delete, params_stoch_sparse=PARAMS)
+    support = model.model_structure["stochastic_sparse_keep"]["s"]
+    assert not support[:, 2].any()
+    assert model.validate_exogenous(PARAMS)
+
+    params_far = {**PARAMS, "s_to_2": 2.0}
+    with pytest.raises(ValueError, match="mass outside the support"):
+        model.validate_exogenous(params_far)
+
+
+def test_simulation_into_deleted_state_raises():
+    model = _setup(prob_s_far_params, sparsity_delete, params_stoch_sparse=PARAMS)
+    n_agents = 100
+    states_initial = {
+        "period": np.zeros(n_agents, dtype=int),
+        "lagged_choice": np.zeros(n_agents, dtype=int),
+        "married": np.zeros(n_agents, dtype=int),
+        "s": np.zeros(n_agents, dtype=int),
+        "assets_end_of_previous_period": np.full(n_agents, 10.0),
+    }
+    df = model.solve(PARAMS).simulate(states_initial=states_initial, seed=0)
+    assert (df["s"] != 2).all()
+
+    params_far = {**PARAMS, "s_to_2": 9.0}
+    solved_far = model.solve(params_far)
+    with pytest.raises(ValueError, match="not in the state space"):
+        solved_far.simulate(states_initial=states_initial, seed=0)
+    with pytest.raises(ValueError, match="not in the state space"):
+        model.solve_and_simulate(
+            params=params_far, states_initial=states_initial, seed=0
+        )
+    solve_and_simulate = model.get_solve_and_simulate_func(
+        states_initial=states_initial, seed=0
+    )
+    with pytest.raises(ValueError, match="not in the state space"):
+        solve_and_simulate(params_far)
+
+
+def _observations(s_observed):
+    n_obs = len(s_observed)
+    observed_states = {
+        "period": np.ones(n_obs, dtype=int),
+        "lagged_choice": np.zeros(n_obs, dtype=int),
+        "married": np.zeros(n_obs, dtype=int),
+        "s": np.asarray(s_observed),
+        "assets_begin_of_period": np.full(n_obs, 10.0),
+    }
+    observed_choices = np.arange(n_obs) % 2
+    return observed_states, observed_choices
+
+
+def test_likelihood_observed_state_deleted_raises():
+    model = _setup(prob_s, sparsity_delete, non_params_stoch_sparse=True)
+    observed_states, observed_choices = _observations([0, 1, 0, 1])
+    ll_func = model.create_experimental_ll_func(
+        params_all=PARAMS,
+        observed_states=observed_states,
+        observed_choices=observed_choices,
+    )
+    assert np.isfinite(ll_func(PARAMS)).all()
+
+    observed_states, observed_choices = _observations([0, 1, 2, 1])
+    with pytest.raises(ValueError, match="not in the state space"):
+        model.create_experimental_ll_func(
+            params_all=PARAMS,
+            observed_states=observed_states,
+            observed_choices=observed_choices,
+        )
+
+
+def weight_s(s_new, params, model_specs):
+    return jnp.where(s_new == 2, 0.0, 0.5)
+
+
+def test_likelihood_unobserved_state_needs_one_valid_combination():
+    model = _setup(prob_s, sparsity_delete, non_params_stoch_sparse=True)
+    s_is_observed = np.array([True, True, False, False])
+
+    def unobserved_state_specs(**custom):
+        return {
+            "observed_bools_states": {"s": s_is_observed},
+            "weighting_vars": {},
+            "weight_func": weight_s,
+            **custom,
+        }
+
+    observed_states, observed_choices = _observations([0, 1, 0, 0])
+    ll_func = model.create_experimental_ll_func(
+        params_all=PARAMS,
+        observed_states=observed_states,
+        observed_choices=observed_choices,
+        unobserved_state_specs=unobserved_state_specs(),
+    )
+    assert np.isfinite(ll_func(PARAMS)).all()
+
+    observed_states, observed_choices = _observations([0, 1, 0, 0])
+    with pytest.raises(ValueError, match="not in the state space"):
+        model.create_experimental_ll_func(
+            params_all=PARAMS,
+            observed_states=observed_states,
+            observed_choices=observed_choices,
+            unobserved_state_specs=unobserved_state_specs(
+                custom_unobserved_states={"s": [2]}
+            ),
+        )
+
+
+def prob_s_params_sum_below_one(s, params):
+    """Sums to 0.9."""
+    prob_0 = jax.nn.sigmoid(params["s_logit"] + s)
+    return 0.9 * jnp.array([prob_0, 1 - prob_0, 0.0])
+
+
+def test_setup_validates_at_params_stoch_sparse():
+    with pytest.raises(ValueError, match="do not sum to 1"):
+        _setup(prob_s_params_sum_below_one, sparsity_proxy, params_stoch_sparse=PARAMS)
 
 
 def test_saved_model_keeps_support(tmp_path):

@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dcegm.interfaces.interface import validate_stochastic_transition
 from dcegm.pre_processing.batches.batch_creation import (
     bundle_law_of_motion_arrays,
     create_batches_and_information,
@@ -161,6 +162,17 @@ def create_model_dict(
             **model_structure["state_choice_space_dict"],
             "index": np.arange(n_state_choices),
         }
+
+    # The support was computed at params_stoch_sparse, so check the transitions
+    # are valid probability vectors there. At other params this runs on demand
+    # (validate_exogenous).
+    if params_stoch_sparse_processed is not None:
+        validate_stochastic_transition(
+            params=params_stoch_sparse_processed,
+            model_config=model_config_processed,
+            model_funcs=model_funcs,
+            model_structure=model_structure,
+        )
 
     model_funcs["stochastic_state_mapping"] = create_stochastic_state_mapping(
         model_structure["stochastic_state_space"],

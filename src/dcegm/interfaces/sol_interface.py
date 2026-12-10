@@ -21,7 +21,10 @@ from dcegm.pre_processing.alternative_sim_functions import (
     generate_alternative_sim_functions,
 )
 from dcegm.pre_processing.shared import try_jax_array
-from dcegm.simulation.sim_utils import create_simulation_df
+from dcegm.simulation.sim_utils import (
+    check_simulated_states_valid,
+    create_simulation_df,
+)
 from dcegm.simulation.simulate import simulate_all_periods
 
 
@@ -99,6 +102,7 @@ class model_solved:
             model_funcs=self.model_funcs,
             alt_model_funcs_sim=self.alternative_sim_funcs,
         )
+        check_simulated_states_valid(sim_dict, self.model_structure)
         return create_simulation_df(sim_dict)
 
     def policy_and_value_for_states_and_choices(self, states, choices):

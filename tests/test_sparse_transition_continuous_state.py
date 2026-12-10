@@ -5,9 +5,23 @@ choice's own continuous grid, where the solution evaluates it. A child is kept i
 kept at some grid point. The probability of the bonus is zero at experience 0, so
 evaluating it at one point would wrongly drop the child state.
 
+Tests:
+
+- ``test_sparse_map_keeps_children_of_continuous_transition``: both bonus children
+  are kept, also at state-choices whose own grid starts at experience 0; the sparse
+  solution equals the dense one.
+- ``test_sparse_map_drops_child_zero_on_the_whole_grid``: a third bonus value with
+  probability 0 on the whole grid is dropped (width 2 in every segment); the sparse
+  solution equals the dense one.
+- ``test_validate_on_own_grid``: ``validate_exogenous`` evaluates the transition on
+  each state-choice's own grid. It passes for the valid transition and raises a
+  ``ValueError`` ("do not sum to 1") for a transition that sums to 1 only at
+  experience 0.
+
 """
 
 import jax.numpy as jnp
+import pytest
 from numpy.testing import assert_array_almost_equal as aaae
 
 import dcegm
@@ -122,3 +136,23 @@ def test_sparse_map_drops_child_zero_on_the_whole_grid():
     solved_sparse = model_sparse.solve(params)
     aaae(solved_dense.value, solved_sparse.value)
     aaae(solved_dense.policy, solved_sparse.policy)
+
+
+def prob_bonus_sum_below_one(experience):
+    """Sums to 1 only at experience 0."""
+    prob = jnp.clip(experience, 0.0, 1.0)
+    return jnp.array([1 - prob, prob / 2])
+
+
+def test_validate_on_own_grid():
+    params, _, _ = toy_models.load_example_params_model_specs_and_config(
+        "with_cont_exp"
+    )
+    model = _setup(non_params_stoch_sparse=True)
+    assert model.validate_exogenous(params)
+
+    model_invalid = _setup(
+        non_params_stoch_sparse=False, transition=prob_bonus_sum_below_one
+    )
+    with pytest.raises(ValueError, match="do not sum to 1"):
+        model_invalid.validate_exogenous(params)

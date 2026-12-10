@@ -217,6 +217,43 @@ def realize_stochastic_states(
     return stochastic_states_next_period
 
 
+def check_simulated_states_valid(sim_dict, model_structure):
+    """Raise if an agent is simulated into a state outside the state space.
+
+    The simulation draws the stochastic states from the full transitions. A state
+    deleted in ``sparsity_condition`` (``False``) or an invalid state has no state-
+    choice, and the lookup of its solution would silently return another state's. This
+    happens if a transition puts mass on a child that was assumed to have probability
+    zero (see ``validate_exogenous``). Proxied states are valid.
+
+    """
+    map_state_choice_to_index = np.asarray(
+        model_structure["map_state_choice_to_index_with_proxy"]
+    )
+    invalid_idx = np.iinfo(map_state_choice_to_index.dtype).max
+    discrete_states_names = model_structure["discrete_states_names"]
+    state_values = tuple(np.asarray(sim_dict[name]) for name in discrete_states_names)
+    # Shape (n_periods, n_agents, n_choices). A state is invalid if it has no choice.
+    state_choice_idxs = map_state_choice_to_index[state_values]
+    invalid = np.all(state_choice_idxs == invalid_idx, axis=-1)
+    if not invalid.any():
+        return
+
+    period_idx, agent_idx = np.argwhere(invalid)[0]
+    example_state = {
+        name: int(values[period_idx, agent_idx])
+        for name, values in zip(discrete_states_names, state_values)
+    }
+    raise ValueError(
+        f"{int(invalid.sum())} simulated agent-periods are in a state that is not "
+        f"in the state space (deleted in sparsity_condition or invalid), the first "
+        f"in simulation period {period_idx}. A stochastic transition reaches a "
+        f"state that was assumed to have probability zero; check the transitions "
+        f"with validate_exogenous. An example state is \n\n"
+        f"{pd.Series(example_state)}"
+    )
+
+
 def create_simulation_df(sim_dict):
     n_periods, n_agents, n_choices = sim_dict["taste_shocks"].shape
 
