@@ -1,5 +1,6 @@
 import copy
 
+import jax
 import jax.lax
 import jax.numpy as jnp
 import numpy as np
@@ -18,7 +19,7 @@ def partially_solve(
     model_structure,
     params,
     n_periods,
-    return_candidates=False,
+    return_candidates,
 ):
     """Partially solve the model for the last n_periods.
 
@@ -56,9 +57,9 @@ def partially_solve(
         relevant_state_choices_mask
     ]
 
-    n_continuous_state_combinations = model_structure["continuous_state_space"][
-        next(iter(model_structure["continuous_state_space"]))
-    ].shape[0]
+    n_continuous_state_combinations = continuous_states_info[
+        "n_continuous_state_combinations"
+    ]
     (
         value_solved,
         policy_solved,
@@ -73,13 +74,14 @@ def partially_solve(
 
     if return_candidates:
         n_assets_end_of_period = model_config["continuous_states_info"][
-            "assets_grid_end_of_period"
-        ].shape[0]
+            "n_assets_end_of_period"
+        ]
         value_candidates, policy_candidates, endog_grid_candidates = (
             create_solution_container(
                 n_total_wealth_grid=n_assets_end_of_period,
                 n_state_choices=relevant_state_choice_space.shape[0],
                 n_continuous_state_combinations=n_continuous_state_combinations,
+                store_endog_grid=True,
             )
         )
 
@@ -98,13 +100,18 @@ def partially_solve(
     last_two_period_batch_info["idx_state_choices_second_last_period"] = (
         last_two_period_batch_info["idx_state_choices_second_last_period"] - rescale_idx
     )
+    # The second last period and every segment have their own transition function.
+    model_funcs_second_last = {
+        **model_funcs,
+        "comp_stoch_trans_vec": model_funcs["comp_stoch_trans_vec_second_last"],
+    }
     last_two_period_sols = solve_last_two_periods(
         params=params,
         continuous_states_info=continuous_states_info,
         model_structure=model_structure,
         income_shocks_scaled=income_shocks_scaled,
         income_shock_weights=income_shock_weights,
-        model_funcs=model_funcs,
+        model_funcs=model_funcs_second_last,
         upper_envelope_method=model_config["upper_envelope"]["method"],
         skip_endog_grid_storage=skip_endog_grid_storage,
         last_two_period_batch_info=last_two_period_batch_info,
@@ -153,6 +160,12 @@ def partially_solve(
     stop_segment_loop = False
     for id_segment in range(batch_info_internal["n_segments"]):
         segment_info = batch_info_internal[f"batches_info_segment_{id_segment}"]
+        model_funcs_segment = {
+            **model_funcs,
+            "comp_stoch_trans_vec": model_funcs["comp_stoch_trans_vec_by_segment"][
+                id_segment
+            ],
+        }
 
         n_batches_in_segment = segment_info["batches_state_choice_idx"].shape[0]
 
@@ -204,6 +217,10 @@ def partially_solve(
                 - rescale_idx
             )
 
+            law_of_motion_arrays_batch = jax.tree.map(
+                lambda leaf: leaf[id_batch], segment_info["law_of_motion_arrays"]
+            )
+
             xs = (
                 idx_to_solve,
                 segment_info["child_state_choices_to_aggr_choice"][id_batch, :, :],
@@ -212,6 +229,7 @@ def partially_solve(
                 segment_info["child_states_idxs"][id_batch, :],
                 state_choices_batch,
                 state_choices_childs_batch,
+                law_of_motion_arrays_batch,
             )
             carry = (value_solved, policy_solved, endog_grid_solved)
             single_period_out_dict = solve_single_period(
@@ -219,9 +237,9 @@ def partially_solve(
                 xs=xs,
                 params=params,
                 continuous_grids_info=continuous_states_info,
-                continuous_state_space=model_structure["continuous_state_space"],
+                state_choice_space_dict=model_structure["state_choice_space_dict"],
                 income_shocks_scaled=income_shocks_scaled,
-                model_funcs=model_funcs,
+                model_funcs=model_funcs_segment,
                 income_shock_weights=income_shock_weights,
                 upper_envelope_method=model_config["upper_envelope"]["method"],
                 skip_endog_grid_storage=skip_endog_grid_storage,
