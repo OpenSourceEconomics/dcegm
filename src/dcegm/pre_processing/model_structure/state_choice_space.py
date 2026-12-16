@@ -3,7 +3,6 @@ import warnings
 import numpy as np
 
 from dcegm.pre_processing.model_structure.continuous_state_grids import (
-    check_continuous_grid_consistency_across_shared_children,
     evaluate_state_specific_continuous_grids,
     merge_resolved_state_specific_lengths,
 )
@@ -252,21 +251,10 @@ def create_state_choice_space_and_child_state_mapping(
         resolved_state_specific_lengths=resolved_state_specific_lengths,
     )
 
-    # Run the grid-consistency check against the *actual* child indices (each child
-    # its own, proxies not collapsed), not the proxied map used for solving. The
-    # proxy is a solution-reuse pointer: parents that transition to genuinely
-    # different children (e.g. death at different ages, all proxied to one
-    # last-period slot) must not be forced to share a grid. The proxied child's
-    # value is independent of the second continuous state (e.g. bequest depends on
-    # wealth, not experience), so reusing one representative parent's grid for it in
-    # the solve stays correct; see continuous_state_grids.py.
-    check_continuous_grid_consistency_across_shared_children(
-        state_choice_space=state_choice_space,
-        discrete_states_names=discrete_states_names,
-        map_state_choice_to_child_states=map_state_choice_to_child_states_actual,
-        grids_per_state_choice=grids_per_state_choice,
-    )
-
+    # The grid-consistency check needs the support of the stochastic transitions
+    # (children reached with probability zero are not shared), so it runs once that
+    # is known: setup_model, check_continuous_grid_consistency_across_shared_children
+    # on the kept children (mask_child_map_to_kept).
     test_child_state_mapping(
         model_config=model_config,
         state_choice_space=state_choice_space,
@@ -285,6 +273,7 @@ def create_state_choice_space_and_child_state_mapping(
         "map_state_choice_to_child_states_actual": (
             map_state_choice_to_child_states_actual
         ),
+        "grids_per_state_choice": grids_per_state_choice,
     }
 
     return dict_of_state_choice_space_objects

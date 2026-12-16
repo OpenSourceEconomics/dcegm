@@ -23,6 +23,9 @@ from dcegm.pre_processing.model_structure.state_choice_space import (
     create_state_choice_space_and_child_state_mapping,
 )
 from dcegm.pre_processing.model_structure.state_space import create_state_space
+from dcegm.pre_processing.model_structure.stochastic_states import (
+    mask_child_map_to_kept,
+)
 
 
 def _base_model_config():
@@ -584,6 +587,25 @@ def _build_state_choice_objects(grid_func_dict, group_resets_on_choice=False):
     )
 
 
+def _build_and_check_grids(**kwargs):
+    """State-choice space and child map, then the grid-consistency check (run by
+    setup_model once the stochastic support is known) on the full actual child map:
+
+    without stochastic sparsity every child is kept.
+
+    """
+    objects = create_state_choice_space_and_child_state_mapping(**kwargs)
+    check_continuous_grid_consistency_across_shared_children(
+        state_choice_space=objects["state_choice_space"],
+        discrete_states_names=kwargs["state_space_arrays"]["discrete_states_names"],
+        map_state_choice_to_child_states=objects[
+            "map_state_choice_to_child_states_actual"
+        ],
+        grids_per_state_choice=objects["grids_per_state_choice"],
+    )
+    return objects
+
+
 def test_grid_depending_on_time_invariant_state_passes():
     def grid_func(group):
         return np.linspace(0, 1, 4) * (group + 1)
@@ -599,7 +621,7 @@ def test_grid_depending_on_time_invariant_state_passes():
 
     # "group" is time invariant and shared by parent and child by construction, so
     # any two parents sharing a child necessarily agree on it -- this must not raise.
-    create_state_choice_space_and_child_state_mapping(
+    _build_and_check_grids(
         model_config=processed_config,
         state_specific_choice_set=state_specific_choice_set,
         next_period_deterministic_state=next_period_deterministic_state,
@@ -633,7 +655,7 @@ def test_grid_depending_on_choice_always_passes():
         {"experience": grid_func}, group_resets_on_choice=True
     )
 
-    create_state_choice_space_and_child_state_mapping(
+    _build_and_check_grids(
         model_config=processed_config,
         state_specific_choice_set=state_specific_choice_set,
         next_period_deterministic_state=next_period_deterministic_state,
@@ -662,7 +684,7 @@ def test_grid_depending_on_lagged_choice_fails():
     # is the *parent's* pre-existing state, not "choice" itself, which always
     # passes through consistently) -- must raise.
     with pytest.raises(ValueError, match="different grids"):
-        create_state_choice_space_and_child_state_mapping(
+        _build_and_check_grids(
             model_config=processed_config,
             state_specific_choice_set=state_specific_choice_set,
             next_period_deterministic_state=next_period_deterministic_state,
@@ -691,7 +713,7 @@ def test_grid_on_state_that_does_not_pass_through_1to1_fails():
     # different own "group" but the same choice share a child while disagreeing on
     # their grid (indexed by their own "group") -- must raise.
     with pytest.raises(ValueError, match="different grids"):
-        create_state_choice_space_and_child_state_mapping(
+        _build_and_check_grids(
             model_config=processed_config,
             state_specific_choice_set=state_specific_choice_set,
             next_period_deterministic_state=next_period_deterministic_state,
@@ -711,7 +733,7 @@ def test_no_state_specific_grids_is_a_no_op():
         _,
     ) = _build_state_choice_objects({})
 
-    create_state_choice_space_and_child_state_mapping(
+    _build_and_check_grids(
         model_config=processed_config,
         state_specific_choice_set=state_specific_choice_set,
         next_period_deterministic_state=next_period_deterministic_state,
@@ -773,4 +795,49 @@ def test_check_function_directly_passes_when_grids_agree():
         discrete_states_names=discrete_states_names,
         map_state_choice_to_child_states=map_state_choice_to_child_states,
         grids_per_state_choice=grids_per_state_choice,
+    )
+
+
+def test_mask_child_map_to_kept_drops_children_of_dropped_values():
+    # Two stochastic states with 2 and 3 values: 6 children per state-choice, the
+    # last state varying fastest. Row 0 drops value 0 of the first state, row 1
+    # value 2 of the second; dropped children become the invalid index, so a parent
+    # reaching a child only through a dropped value does not share it.
+    map_child = np.arange(12, dtype=np.uint16).reshape(2, 6)
+    support = {
+        "a": {"keep": np.array([[False, True], [True, True]])},
+        "b": {"keep": np.array([[True, True, True], [True, True, False]])},
+    }
+    masked = mask_child_map_to_kept(map_child, support)
+    invalid = np.iinfo(np.uint16).max
+    expected = np.array(
+        [
+            [invalid, invalid, invalid, 3, 4, 5],
+            [6, 7, invalid, 9, 10, invalid],
+        ]
+    )
+    np.testing.assert_array_equal(masked, expected)
+    # The input is not changed
+    np.testing.assert_array_equal(map_child, np.arange(12).reshape(2, 6))
+
+
+def test_grid_check_on_kept_children_passes_when_conflict_is_dropped():
+    # Two parents with different grids share child 7; the second parent reaches it
+    # only through a dropped stochastic value, so on the kept map they share nothing.
+    state_choice_space = np.array([[0, 0], [0, 1]], dtype=np.uint8)
+    grids = {"experience": np.array([[0.0, 1.0], [0.0, 2.0]])}
+    map_child = np.array([[7, 8], [7, 9]], dtype=np.uint16)
+    with pytest.raises(ValueError, match="different grids"):
+        check_continuous_grid_consistency_across_shared_children(
+            state_choice_space=state_choice_space,
+            discrete_states_names=["period"],
+            map_state_choice_to_child_states=map_child,
+            grids_per_state_choice=grids,
+        )
+    support = {"s": {"keep": np.array([[True, True], [False, True]])}}
+    check_continuous_grid_consistency_across_shared_children(
+        state_choice_space=state_choice_space,
+        discrete_states_names=["period"],
+        map_state_choice_to_child_states=mask_child_map_to_kept(map_child, support),
+        grids_per_state_choice=grids,
     )

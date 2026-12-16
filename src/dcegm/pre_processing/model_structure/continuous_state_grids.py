@@ -223,11 +223,14 @@ def check_continuous_grid_consistency_across_shared_children(
     The batch-creation code (``pre_processing/batches/``) deduplicates children purely
     by discrete-state index (``np.unique`` on ``map_state_choice_to_child_states``) and
     computes the continuation-value interpolation once per unique child, reusing it for
-    every parent state-choice that maps to it. That shared computation is fed the
-    *parent's* own continuous grid (as "last period's grid", see ``law_of_motion.py``).
-    If two parent state-choices that share a child disagreed on their own grid, the
-    shared computation could only use one of them, silently corrupting the other's
-    continuation values.
+    every parent state-choice that maps to it. With stochastic sparsity the batches use
+    only the kept children, so the caller (setup_model) passes the child map with the
+    children of dropped stochastic values masked (``mask_child_map_to_kept``): a parent
+    reaching a child only with probability zero does not share it. That shared
+    computation is fed the *parent's* own continuous grid (as "last period's grid", see
+    ``law_of_motion.py``). If two parent state-choices that share a child disagreed on
+    their own grid, the shared computation could only use one of them, silently
+    corrupting the other's continuation values.
 
     Grids live on the state-choice space (see
     ``evaluate_state_specific_continuous_grids`` above), so each row's "own grid" is

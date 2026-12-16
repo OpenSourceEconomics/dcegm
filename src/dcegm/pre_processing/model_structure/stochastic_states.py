@@ -548,3 +548,32 @@ def create_comp_stoch_trans_vecs_for_batches(model_funcs, model_config, batch_in
             )
             by_segment.append(segment_func)
     return second_last, by_segment
+
+
+def mask_child_map_to_kept(map_child, support):
+    """The child map with every child of a dropped stochastic value (not ``keep`` in the
+    support) set to the invalid index.
+
+    These are the children the batches deduplicate and compute once for all parents
+    (``create_sparse_child_maps``): a child a parent reaches only through a dropped
+    value (e.g. with probability exactly zero) is not shared with that parent, so the
+    grid-consistency check runs on this map. Without sparsity every child is kept and
+    the map is unchanged.
+
+    """
+    names = list(support)
+    if len(names) == 0:
+        return map_child
+    invalid_idx = np.iinfo(map_child.dtype).max
+    masked = np.array(map_child, copy=True)
+    for start in range(0, masked.shape[0], SUPPORT_BLOCK_SIZE):
+        stop = min(start + SUPPORT_BLOCK_SIZE, masked.shape[0])
+        # Kronecker product over the stochastic states, in the order of the
+        # stochastic state space (the columns of the child map).
+        kept = support[names[0]]["keep"][start:stop]
+        for name in names[1:]:
+            kept_next = support[name]["keep"][start:stop]
+            kept = (kept[:, :, None] & kept_next[:, None, :]).reshape(stop - start, -1)
+        block = masked[start:stop]
+        block[~kept] = invalid_idx
+    return masked

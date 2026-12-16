@@ -21,6 +21,7 @@ from dcegm.pre_processing.model_functions.upper_evelope_wrapper import (
     create_upper_envelope_function,
 )
 from dcegm.pre_processing.model_structure.continuous_state_grids import (
+    check_continuous_grid_consistency_across_shared_children,
     merge_resolved_state_specific_lengths,
     pin_state_specific_lengths_from_first_state_choice,
 )
@@ -31,6 +32,7 @@ from dcegm.pre_processing.model_structure.stochastic_states import (
     compute_stochastic_support,
     create_comp_stoch_trans_vecs_for_batches,
     create_stochastic_state_mapping,
+    mask_child_map_to_kept,
 )
 from dcegm.pre_processing.shared import (
     create_array_with_smallest_int_dtype,
@@ -142,6 +144,23 @@ def create_model_dict(
         model_structure=model_structure,
         support=stochastic_support,
         n_periods=model_config_processed["n_periods"],
+    )
+
+    # Parents sharing a child must agree on their own grids: the batches compute the
+    # child's continuation once with one representative parent's grid. Shared are
+    # the kept children of the *actual* map (each child its own, proxies not
+    # collapsed): the proxy is a solution-reuse pointer, so parents of genuinely
+    # different children (e.g. death at different ages, proxied to one last-period
+    # slot) need not share a grid, and a child reached only through a dropped
+    # stochastic value (probability zero) is not computed for that parent.
+    check_continuous_grid_consistency_across_shared_children(
+        state_choice_space=model_structure["state_choice_space"],
+        discrete_states_names=model_structure["discrete_states_names"],
+        map_state_choice_to_child_states=mask_child_map_to_kept(
+            model_structure["map_state_choice_to_child_states_actual"],
+            stochastic_support,
+        ),
+        grids_per_state_choice=model_structure.pop("grids_per_state_choice"),
     )
 
     # The kept values are used per batch segment (create_batches_and_information):
